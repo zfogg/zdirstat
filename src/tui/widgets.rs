@@ -1079,6 +1079,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 &mut painted,
             );
         } else {
+            let icon_style = self.options.resolved_icon_style();
+            let icon_palette = palette_for_colors(colors);
             self.draw_map(buf, &regions, colors, &mut painted);
             if let Some(tree) = &self.remote_tree
                 && !regions.tree.is_empty()
@@ -1117,7 +1119,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         ));
                     }
                 }
-                widget.render_at(regions.tree, buf, reference);
+                widget.render_with_icons(
+                    regions.tree,
+                    buf,
+                    reference,
+                    icon_style,
+                    Some(icon_palette),
+                );
             } else if !self.indexed_page
                 && let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
@@ -1155,7 +1163,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         row.entry.id,
                     ));
                 }
-                widget.render_at(regions.tree, buf, reference);
+                widget.render_with_icons(
+                    regions.tree,
+                    buf,
+                    reference,
+                    icon_style,
+                    Some(icon_palette),
+                );
             }
             if !regions.details.is_empty() {
                 buf.set_style(regions.details, colors.panel);
@@ -1229,13 +1243,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
+            let nerd_font = self.options.resolved_icon_style() == crate::file_type::IconStyle::Nerd;
             panel.draw(
                 frame,
                 regions.types,
                 TypePaint {
                     focused: self.panels.focus() == Pane::Types,
                     glyphs: self.options.glyphs,
-                    nerd_font: false,
+                    nerd_font,
                     panel: colors.panel,
                     focus: colors.focus,
                 },
@@ -1990,6 +2005,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         }
     }
+}
+
+fn palette_for_colors(colors: Colors) -> crate::palette::TerminalPalette {
+    let mut palette = super::colors::fallback_palette(colors.theme);
+    if palette.depth != crate::palette::ColorDepth::Monochrome {
+        palette.depth = match colors.panel.fg {
+            Some(Color::Rgb(..)) => crate::palette::ColorDepth::TrueColor,
+            Some(Color::Indexed(_)) => crate::palette::ColorDepth::Ansi256,
+            Some(Color::Reset) => crate::palette::ColorDepth::Monochrome,
+            Some(_) => crate::palette::ColorDepth::Ansi16,
+            None => palette.depth,
+        };
+    }
+    palette
 }
 
 fn accent_style(base: Style, theme: Theme) -> Style {

@@ -67,13 +67,14 @@ pub fn run_indexed_directory_appearance(
 fn run_indexed_directory_inner(
     root: std::path::PathBuf,
     mut page: DirectoryPage,
-    options: Options,
+    mut options: Options,
     config: Config,
     scope: Scope,
     mut palette: TerminalPalette,
     automatic: bool,
     mut fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     with_terminal_appearance(
         "the indexed disk map",
         "map",

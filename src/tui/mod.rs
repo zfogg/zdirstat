@@ -139,6 +139,10 @@ pub struct Options {
     pub metric: ByteMetric,
     pub age_source: AgeSource,
     pub glyphs: Glyphs,
+    /// Optional explicit icon style. When `None`, `MapApp` defaults to
+    /// `IconStyle::Emoji` in tests while live terminal entrypoints resolve
+    /// `ZDIRSTAT_ICONS` / terminal Nerd Font preference.
+    pub icon_style: Option<crate::file_type::IconStyle>,
     /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
     pub mouse: bool,
@@ -152,9 +156,31 @@ impl Default for Options {
             metric: ByteMetric::Allocated,
             age_source: AgeSource::default(),
             glyphs: Glyphs::Utf8,
+            icon_style: None,
             theme: Theme::default(),
             mouse: true,
             read_only: false,
+        }
+    }
+}
+
+impl Options {
+    pub fn resolved_icon_style(&self) -> crate::file_type::IconStyle {
+        self.icon_style
+            .unwrap_or(crate::file_type::IconStyle::Emoji)
+    }
+
+    pub(crate) fn resolve_for_terminal(&mut self) {
+        if self.icon_style.is_none() {
+            self.icon_style = Some(
+                crate::util::terminal::configured_icon_style_env().unwrap_or_else(|| {
+                    if crate::util::terminal::prefers_nerd_font(true) {
+                        crate::file_type::IconStyle::Nerd
+                    } else {
+                        crate::file_type::IconStyle::Emoji
+                    }
+                }),
+            );
         }
     }
 }

@@ -1955,11 +1955,12 @@ pub(super) fn run_volume(
 pub(super) fn run_query(
     search: SearchPane,
     client: Option<Client>,
-    options: Options,
+    mut options: Options,
     palette: TerminalPalette,
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     with_terminal(
         "indexed search",
         "search",
@@ -1998,10 +1999,11 @@ pub fn run(
 /// Open an interactive terminal with the effective Vim preference.
 pub fn run_with_vim(
     snapshot: &Snapshot,
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     with_terminal("the disk map", "map", options.mouse, |terminal, session| {
         let mut app = MapApp::new(snapshot, options, renderer);
         app.set_vim(vim);
@@ -2660,7 +2662,7 @@ pub fn run_map_configured_at(
 )]
 fn configured_map(
     snapshots: &[Snapshot],
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     config: Config,
     scope: Scope,
@@ -2669,6 +2671,7 @@ fn configured_map(
     automatic: bool,
     local: Option<LocalCleanup>,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     let vim = config.open(scope.clone())?.vim_bindings()?;
     with_terminal_appearance(
         "the disk map",
@@ -2945,6 +2948,7 @@ fn startup_appearance(
     palette: &mut TerminalPalette,
     appearance: crate::appearance::Appearance,
 ) {
+    options.resolve_for_terminal();
     #[cfg(windows)]
     {
         let theme = appearance.resolve_cli();
@@ -2953,7 +2957,7 @@ fn startup_appearance(
         palette.theme = theme;
     }
     #[cfg(not(windows))]
-    let _ = (options, renderer, palette, appearance);
+    let _ = (renderer, palette, appearance);
 }
 
 #[expect(
@@ -2968,7 +2972,7 @@ fn run_indexed_inner(
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_roots: Vec<PathBuf>,
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     config: Config,
     scope: Scope,
@@ -2976,6 +2980,7 @@ fn run_indexed_inner(
     fps: NonZeroU16,
     automatic: bool,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     if (local_file_root.is_some()
         || local_cleanup_root.is_some()
         || !trusted_cleanup_roots.is_empty())

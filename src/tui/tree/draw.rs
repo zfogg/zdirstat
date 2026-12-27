@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::{path::Path, time::SystemTime};
 
 use ratatui::{
     buffer::Buffer,
@@ -10,8 +10,9 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    file_type::{EntryIcon, ProbePolicy, resolve_entry},
+    file_type::{EntryIcon, IconColor, IconStyle, ProbePolicy, resolve_entry, resolve_nerd_icon},
     map::{Glyphs, escape_label},
+    palette::TerminalPalette,
     snapshot::{ByteMetric, Entry, EntryId, EntryKind, Snapshot},
     util::format::{ByteUnits, format_byte_measure, format_local_timestamp},
 };
@@ -49,7 +50,15 @@ impl TreeWidget<'_> {
             .collect()
     }
 
-    fn draw_row(&self, row: TreeRow<'_>, area: Rect, buf: &mut Buffer, reference: SystemTime) {
+    fn draw_row(
+        &self,
+        row: TreeRow<'_>,
+        area: Rect,
+        buf: &mut Buffer,
+        reference: SystemTime,
+        icon_style: IconStyle,
+        palette: Option<TerminalPalette>,
+    ) {
         let id = row.entry.id;
         let selected = self.state.cursor() == Some(id);
         let cursor = if selected { '>' } else { ' ' };
@@ -62,17 +71,8 @@ impl TreeWidget<'_> {
             _ => ' ',
         };
         let path = self.snapshot.display_path(row.entry);
-        let (icon, icon_space) = match (row.entry.kind, self.glyphs) {
-            (EntryKind::Directory, Glyphs::Utf8) => {
-                (EntryIcon::for_directory(row.expanded).utf8(), " ")
-            }
-            (kind, Glyphs::Utf8) => (
-                resolve_entry(path, kind, ProbePolicy::NameOnly).icon.utf8(),
-                " ",
-            ),
-            (EntryKind::Directory, Glyphs::Ascii) => ("[D]", " "),
-            (_, Glyphs::Ascii) => ("", ""),
-        };
+        let (icon, icon_space, icon_color) =
+            resolve_row_icon(path, row.entry.kind, row.expanded, self.glyphs, icon_style);
         let name = escape_label(path.file_name().unwrap_or(path.as_os_str()), self.glyphs);
         let style = if marked {
             self.base.add_modifier(Modifier::REVERSED)
@@ -91,10 +91,8 @@ impl TreeWidget<'_> {
             .depth
             .saturating_mul(2)
             .min(usize::from(name_col.width.saturating_sub(10)) / 2);
-        let title = format!(
-            "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{icon_space}{name}",
-            ""
-        );
+        let prefix = format!("{cursor}{mark}{highlight} {:indent$}{branch} ", "");
+        let title = format!("{prefix}{icon}{icon_space}{name}");
         write(buf, name_col, &title, style);
         write(
             buf,
@@ -109,10 +107,25 @@ impl TreeWidget<'_> {
         write_time(buf, created, row.entry.created_at, reference, style);
         // Wide glyphs reset their continuation cells during text rendering.
         buf.set_style(area, style);
+        if !selected && !marked {
+            paint_row_icon_style(buf, name_col, &prefix, icon, icon_color, self.base, palette);
+        }
     }
 
     /// Use the frame's reference for all relative ages, including the host details.
     pub fn render_at(&self, area: Rect, buf: &mut Buffer, reference: SystemTime) {
+        self.render_with_icons(area, buf, reference, IconStyle::Emoji, None);
+    }
+
+    /// Render the tree using the chosen icon style and optional theme palette.
+    pub fn render_with_icons(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        reference: SystemTime,
+        icon_style: IconStyle,
+        palette: Option<TerminalPalette>,
+    ) {
         if area.is_empty() {
             return;
         }
@@ -166,7 +179,14 @@ impl TreeWidget<'_> {
             .enumerate()
         {
             let y = area.y + 2 + index as u16;
-            self.draw_row(row, Rect::new(area.x, y, area.width, 1), buf, reference);
+            self.draw_row(
+                row,
+                Rect::new(area.x, y, area.width, 1),
+                buf,
+                reference,
+                icon_style,
+                palette,
+            );
             painted = index + 1;
         }
         metrics::painted(started, painted);
@@ -270,6 +290,77 @@ pub(super) fn write_time(
         };
         write(buf, area, label, style);
     }
+}
+
+pub(super) fn resolve_row_icon(
+    path: &Path,
+    kind: EntryKind,
+    expanded: bool,
+    glyphs: Glyphs,
+    icon_style: IconStyle,
+) -> (&'static str, &'static str, Option<IconColor>) {
+    match glyphs {
+        Glyphs::Ascii => match kind {
+            EntryKind::Directory => ("[D]", " ", None),
+            _ => ("", "", None),
+        },
+        Glyphs::Utf8 => match icon_style {
+            IconStyle::Emoji => match kind {
+                EntryKind::Directory => (EntryIcon::for_directory(expanded).utf8(), " ", None),
+                _ => (
+                    resolve_entry(path, kind, ProbePolicy::NameOnly).icon.utf8(),
+                    " ",
+                    None,
+                ),
+            },
+            IconStyle::Nerd => {
+                let resolved = resolve_entry(path, kind, ProbePolicy::NameOnly);
+                let nerd = resolve_nerd_icon(path, kind, expanded, &resolved);
+                (nerd.glyph, " ", Some(nerd.color))
+            }
+            IconStyle::Ascii => {
+                let icon = match kind {
+                    EntryKind::Directory => EntryIcon::for_directory(expanded),
+                    _ => resolve_entry(path, kind, ProbePolicy::NameOnly).icon,
+                };
+                (icon.ascii_tag(), " ", Some(IconColor::from(icon)))
+            }
+        },
+    }
+}
+
+pub(super) fn paint_row_icon_style(
+    buf: &mut Buffer,
+    name_col: Rect,
+    prefix: &str,
+    icon: &str,
+    icon_color: Option<IconColor>,
+    base: Style,
+    palette: Option<TerminalPalette>,
+) {
+    if name_col.is_empty() || icon.is_empty() {
+        return;
+    }
+    let (Some(color), Some(palette)) = (icon_color, palette) else {
+        return;
+    };
+    let fg_patch = palette.icon_ratatui(color);
+    if fg_patch == Style::new() {
+        return;
+    }
+    let prefix_width = prefix.width();
+    let icon_width = icon.width();
+    let name_width = usize::from(name_col.width);
+    if icon_width == 0 || prefix_width >= name_width {
+        return;
+    }
+    let available = name_width - prefix_width;
+    if icon.chars().count() == 1 && icon_width > available {
+        return;
+    }
+    let width = icon_width.min(available) as u16;
+    let icon_rect = Rect::new(name_col.x + prefix_width as u16, name_col.y, width, 1);
+    buf.set_style(icon_rect, base.patch(fg_patch));
 }
 
 pub(super) fn write(buf: &mut Buffer, area: Rect, value: &str, style: Style) {

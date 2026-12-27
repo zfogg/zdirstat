@@ -4,22 +4,32 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+};
 use zdirstat::{
     file_type::{
-        EntryIcon, IconColor, ProbePolicy, ResolvedNerdIcon, nerd_for_extension, resolve_entry,
-        resolve_nerd_icon,
+        EntryIcon, FileIcon, FileTypeIndex, IconColor, IconStyle, ProbePolicy, ResolvedNerdIcon,
+        SuffixRules, nerd_for_extension, resolve_entry, resolve_nerd_icon,
     },
     index::Revision,
-    map::Glyphs,
+    map::{Glyphs, StyleRole},
     palette::{ColorDepth, TerminalPalette, Theme},
     snapshot::{
         ByteAttribution, ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
         Snapshot, SnapshotTimes,
     },
-    tui::tree::{
-        Expansion, TreeAction, TreeState, TreeWidget,
-        remote::{DirectoryResult, RemoteTree, RemoteTreeWidget},
+    tui::{
+        MapApp, Options, TerminalMapSource,
+        tree::{
+            Expansion, TreeAction, TreeState, TreeWidget,
+            remote::{DirectoryResult, RemoteTree, RemoteTreeWidget},
+        },
+        types::{TypePaint, TypePanel},
     },
 };
 
@@ -1183,4 +1193,687 @@ fn terminal_palette_icon_styles_are_foreground_only_and_theme_aware() {
             "{color:?} should differ between Dark and Light themes"
         );
     }
+}
+
+struct NerdTreeFixture {
+    snapshot: Snapshot,
+    reference: SystemTime,
+    src_dir: EntryId,
+    notes_md: EntryId,
+}
+
+fn nerd_tree_fixture() -> NerdTreeFixture {
+    let reference = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let root_path = PathBuf::from("project");
+    let git_dir_path = root_path.join(".git");
+    let src_dir_path = root_path.join("src");
+
+    let make_entry = |id: u64, parent: Option<u64>, path: PathBuf, kind: EntryKind, size: u64| {
+        let bytes = ByteSizes {
+            apparent: Bytes::Known(size),
+            allocated: Bytes::Known(size),
+        };
+        Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path,
+            kind,
+            object: None,
+            observed_bytes: bytes,
+            subtree_bytes: bytes,
+            descendants: Counts::default(),
+            observed_at: Some(reference - Duration::from_secs(5)),
+            modified_at: Some(reference - Duration::from_secs(3600)),
+            created_at: Some(reference - Duration::from_secs(7200)),
+            coverage: Coverage::Complete,
+            stale: false,
+        }
+    };
+
+    let entries = vec![
+        Entry {
+            descendants: Counts {
+                files: 7,
+                directories: 2,
+            },
+            ..make_entry(1, None, root_path.clone(), EntryKind::Directory, 20_000)
+        },
+        Entry {
+            descendants: Counts {
+                files: 1,
+                directories: 0,
+            },
+            ..make_entry(
+                2,
+                Some(1),
+                git_dir_path.clone(),
+                EntryKind::Directory,
+                8_192,
+            )
+        },
+        make_entry(
+            3,
+            Some(2),
+            git_dir_path.join("HEAD"),
+            EntryKind::File,
+            8_192,
+        ),
+        Entry {
+            descendants: Counts {
+                files: 1,
+                directories: 0,
+            },
+            ..make_entry(
+                4,
+                Some(1),
+                src_dir_path.clone(),
+                EntryKind::Directory,
+                6_144,
+            )
+        },
+        make_entry(
+            5,
+            Some(4),
+            src_dir_path.join("lib.rs"),
+            EntryKind::File,
+            6_144,
+        ),
+        make_entry(
+            6,
+            Some(1),
+            root_path.join("Cargo.toml"),
+            EntryKind::File,
+            3_072,
+        ),
+        make_entry(
+            7,
+            Some(1),
+            root_path.join("logo.png"),
+            EntryKind::File,
+            2_048,
+        ),
+        make_entry(
+            8,
+            Some(1),
+            root_path.join("release.tar.gz"),
+            EntryKind::File,
+            1_024,
+        ),
+        make_entry(9, Some(1), root_path.join("notes.md"), EntryKind::File, 512),
+        make_entry(
+            10,
+            Some(1),
+            root_path.join("latest-link"),
+            EntryKind::Symlink,
+            256,
+        ),
+    ];
+
+    let snapshot = Snapshot::new(
+        EntryId(1),
+        entries,
+        SnapshotTimes {
+            started_at: reference - Duration::from_secs(10),
+            finished_at: reference,
+            reference_at: reference,
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .unwrap();
+
+    NerdTreeFixture {
+        snapshot,
+        reference,
+        src_dir: EntryId(4),
+        notes_md: EntryId(9),
+    }
+}
+
+fn find_row_y(lines: &[String], needle: &str, label: &str) -> u16 {
+    lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| {
+            panic!(
+                "{label}: missing row for {needle:?} in:\n{}",
+                lines.join("\n")
+            )
+        }) as u16
+}
+
+fn find_symbol_x(buf: &Buffer, area: Rect, y: u16, symbol: &str, label: &str) -> u16 {
+    (area.left()..area.right())
+        .find(|&x| buf[(x, y)].symbol() == symbol)
+        .unwrap_or_else(|| {
+            let row: String = (area.left()..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            panic!("{label}: missing symbol {symbol:?} on row {y}: {row:?}")
+        })
+}
+
+fn assert_nerd_tree_rendering(
+    buf: &Buffer,
+    area: Rect,
+    palette: TerminalPalette,
+    base: Style,
+    focus: Style,
+    label: &str,
+) {
+    let lines = buffer_lines(buf, area);
+
+    let expected_unselected = [
+        ("project", "\u{f115}", IconColor::Blue),
+        (".git", "\u{e5fb}", IconColor::Orange),
+        ("lib.rs", "\u{e68b}", IconColor::Orange),
+        ("Cargo.toml", "\u{e68b}", IconColor::Orange),
+        ("logo.png", "\u{f1c5}", IconColor::Magenta),
+        ("release.tar.gz", "\u{f410}", IconColor::Red),
+        ("latest-link", "\u{f0c1}", IconColor::Cyan),
+    ];
+    for (name, glyph, color) in expected_unselected {
+        let y = find_row_y(&lines, name, label);
+        let x = find_symbol_x(buf, area, y, glyph, label);
+        let expected_fg = palette.icon_ratatui(color).fg.unwrap();
+        assert_eq!(
+            buf[(x, y)].fg,
+            expected_fg,
+            "{label}: unselected {name:?} icon should use {color:?} fg"
+        );
+        assert_eq!(
+            buf[(x, y)].bg,
+            base.bg.unwrap(),
+            "{label}: unselected {name:?} icon should preserve base bg"
+        );
+        // Trailing space after the icon must stay in base fg (no color bleed).
+        assert_eq!(
+            buf[(x + 1, y)].fg,
+            base.fg.unwrap(),
+            "{label}: {name:?} icon color must not bleed past glyph"
+        );
+    }
+
+    // Selected row (`src`) renders Nerd Font icon with full-row focus style (no icon fg override).
+    let src_y = find_row_y(&lines, "src", label);
+    let src_x = find_symbol_x(buf, area, src_y, "\u{f08de}", label);
+    assert_eq!(
+        buf[(src_x, src_y)].fg,
+        focus.fg.unwrap(),
+        "{label}: selected row icon must preserve focus fg"
+    );
+    assert!(
+        buf[(src_x, src_y)]
+            .modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED),
+        "{label}: selected row icon must preserve focus modifiers"
+    );
+
+    // Marked row (`notes.md`) renders Nerd Font icon with REVERSED style (no icon fg override).
+    let notes_y = find_row_y(&lines, "notes.md", label);
+    let notes_x = find_symbol_x(buf, area, notes_y, "\u{f48a}", label);
+    assert_eq!(
+        buf[(notes_x, notes_y)].fg,
+        base.fg.unwrap(),
+        "{label}: marked row icon must preserve base fg"
+    );
+    assert!(
+        buf[(notes_x, notes_y)]
+            .modifier
+            .contains(Modifier::REVERSED),
+        "{label}: marked row icon must preserve REVERSED modifier"
+    );
+}
+
+fn assert_ascii_style_tree_rendering(
+    buf: &Buffer,
+    area: Rect,
+    palette: TerminalPalette,
+    focus: Style,
+    label: &str,
+) {
+    let lines = buffer_lines(buf, area);
+    assert!(
+        buf.content().iter().all(|cell| cell.symbol().is_ascii()),
+        "{label}: IconStyle::Ascii must remain pure ASCII:\n{}",
+        lines.join("\n")
+    );
+    for (name, tag) in [
+        ("project", "[D] "),
+        (".git", "[D] "),
+        ("src", "[D] "),
+        ("lib.rs", "[C] "),
+        ("Cargo.toml", "[G] "),
+        ("logo.png", "[I] "),
+        ("release.tar.gz", "[Z] "),
+        ("notes.md", "[T] "),
+        ("latest-link", "[L] "),
+    ] {
+        let y = find_row_y(&lines, name, label);
+        assert!(
+            lines[usize::from(y)].contains(tag),
+            "{label}: expected {name:?} row to contain {tag:?}, got {:?}",
+            lines[usize::from(y)]
+        );
+    }
+
+    // Unselected ASCII tag receives IconColor::from(EntryIcon).
+    let logo_y = find_row_y(&lines, "logo.png", label);
+    let tag_x = lines[usize::from(logo_y)].find("[I] ").unwrap() as u16;
+    let expected_fg = palette
+        .icon_ratatui(IconColor::from(EntryIcon::Image))
+        .fg
+        .unwrap();
+    for offset in 0..3 {
+        assert_eq!(
+            buf[(tag_x + offset, logo_y)].fg,
+            expected_fg,
+            "{label}: [I] cell {offset} should use Image IconColor"
+        );
+    }
+
+    // Selected row (`src`) keeps focus style on `[D]`.
+    let src_y = find_row_y(&lines, "src", label);
+    let src_tag_x = lines[usize::from(src_y)].find("[D] ").unwrap() as u16;
+    assert_eq!(
+        buf[(src_tag_x, src_y)].fg,
+        focus.fg.unwrap(),
+        "{label}: selected row ASCII tag must preserve focus fg"
+    );
+}
+
+#[test]
+fn tui_tree_and_remote_tree_widgets_render_nerd_and_ascii_icons_with_theme_colors() {
+    let fixture = nerd_tree_fixture();
+    let area = Rect::new(0, 0, 100, 14);
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    let base = palette.ratatui(StyleRole::Panel);
+    let focus = palette.ratatui(StyleRole::Focus);
+
+    // 1. Local TreeWidget (cursor on `src` expanded, `notes.md` marked).
+    let mut local_tree = TreeState::new(
+        &fixture.snapshot,
+        fixture.snapshot.root().id,
+        ByteMetric::Allocated,
+    );
+    local_tree
+        .action(&fixture.snapshot, TreeAction::Reveal(fixture.src_dir), 12)
+        .unwrap();
+    local_tree
+        .action(
+            &fixture.snapshot,
+            TreeAction::SetExpanded(Expansion::Expand),
+            12,
+        )
+        .unwrap();
+
+    let local_marked = |id: EntryId| id == fixture.notes_md;
+    let local_widget = |glyphs| TreeWidget {
+        state: &local_tree,
+        snapshot: &fixture.snapshot,
+        glyphs,
+        focused: true,
+        base,
+        focus,
+        marked: &local_marked,
+        highlighted: &|_| false,
+    };
+
+    let mut nerd_buf = Buffer::empty(area);
+    local_widget(Glyphs::Utf8).render_with_icons(
+        area,
+        &mut nerd_buf,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    assert_nerd_tree_rendering(&nerd_buf, area, palette, base, focus, "TreeWidget(Nerd)");
+
+    let mut ascii_style_buf = Buffer::empty(area);
+    local_widget(Glyphs::Utf8).render_with_icons(
+        area,
+        &mut ascii_style_buf,
+        fixture.reference,
+        IconStyle::Ascii,
+        Some(palette),
+    );
+    assert_ascii_style_tree_rendering(
+        &ascii_style_buf,
+        area,
+        palette,
+        focus,
+        "TreeWidget(AsciiStyle)",
+    );
+
+    // Glyphs::Ascii ignores IconStyle::Nerd and stays pure ASCII (`[D]` for dirs, none for files).
+    let mut pure_ascii_buf = Buffer::empty(area);
+    local_widget(Glyphs::Ascii).render_with_icons(
+        area,
+        &mut pure_ascii_buf,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    let pure_ascii_lines = buffer_lines(&pure_ascii_buf, area);
+    assert!(
+        pure_ascii_buf
+            .content()
+            .iter()
+            .all(|cell| cell.symbol().is_ascii())
+    );
+    let lib_y = find_row_y(&pure_ascii_lines, "lib.rs", "TreeWidget(Glyphs::Ascii)");
+    assert!(!pure_ascii_lines[usize::from(lib_y)].contains("[C]"));
+
+    // 2. RemoteTreeWidget populated from the same snapshot entries.
+    let root = fixture.snapshot.root().clone();
+    let root_children: Vec<Entry> = fixture
+        .snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(root.id))
+        .cloned()
+        .collect();
+    let src_dir = fixture.snapshot.entry(fixture.src_dir).unwrap().clone();
+    let src_children: Vec<Entry> = fixture
+        .snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(src_dir.id))
+        .cloned()
+        .collect();
+
+    let mut remote_tree = RemoteTree::new(root.clone(), Revision(1), ByteMetric::Allocated);
+    let root_req = remote_tree.pending_requests().pop().unwrap();
+    remote_tree
+        .accept_page(
+            &root_req,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: root,
+                total: root_children.len() as u64,
+                children: root_children,
+                previous: None,
+                next: None,
+            },
+        )
+        .unwrap();
+
+    remote_tree.action(TreeAction::Reveal(src_dir.id), 12);
+    remote_tree.action(TreeAction::SetExpanded(Expansion::Expand), 12);
+    let src_req = remote_tree.pending_requests().pop().unwrap();
+    remote_tree
+        .accept_page(
+            &src_req,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: src_dir,
+                total: src_children.len() as u64,
+                children: src_children,
+                previous: None,
+                next: None,
+            },
+        )
+        .unwrap();
+
+    let remote_marked = |entry: &Entry| entry.id == fixture.notes_md;
+    let remote_widget = |glyphs| RemoteTreeWidget {
+        state: &remote_tree,
+        glyphs,
+        focused: true,
+        base,
+        focus,
+        marked: &remote_marked,
+        highlighted: &|_| false,
+    };
+
+    let mut remote_nerd_buf = Buffer::empty(area);
+    remote_widget(Glyphs::Utf8).render_with_icons(
+        area,
+        &mut remote_nerd_buf,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    assert_nerd_tree_rendering(
+        &remote_nerd_buf,
+        area,
+        palette,
+        base,
+        focus,
+        "RemoteTreeWidget(Nerd)",
+    );
+
+    let mut remote_ascii_buf = Buffer::empty(area);
+    remote_widget(Glyphs::Utf8).render_with_icons(
+        area,
+        &mut remote_ascii_buf,
+        fixture.reference,
+        IconStyle::Ascii,
+        Some(palette),
+    );
+    assert_ascii_style_tree_rendering(
+        &remote_ascii_buf,
+        area,
+        palette,
+        focus,
+        "RemoteTreeWidget(AsciiStyle)",
+    );
+}
+
+#[test]
+fn tui_file_types_panel_renders_per_extension_nerd_font_icons() {
+    let reference = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let root = PathBuf::from("project");
+    let make_entry = |id: u64, parent: Option<u64>, path: PathBuf, kind: EntryKind, size: u64| {
+        let bytes = ByteSizes {
+            apparent: Bytes::Known(size),
+            allocated: Bytes::Known(size),
+        };
+        Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path,
+            kind,
+            object: None,
+            observed_bytes: bytes,
+            subtree_bytes: bytes,
+            descendants: Counts::default(),
+            observed_at: Some(reference),
+            modified_at: Some(reference - Duration::from_secs(60)),
+            created_at: Some(reference - Duration::from_secs(120)),
+            coverage: Coverage::Complete,
+            stale: false,
+        }
+    };
+
+    let entries = vec![
+        Entry {
+            descendants: Counts {
+                files: 6,
+                directories: 0,
+            },
+            ..make_entry(1, None, root.clone(), EntryKind::Directory, 21_000)
+        },
+        make_entry(2, Some(1), root.join("lib.rs"), EntryKind::File, 6_000),
+        make_entry(3, Some(1), root.join("app.py"), EntryKind::File, 5_000),
+        make_entry(4, Some(1), root.join("index.ts"), EntryKind::File, 4_000),
+        make_entry(5, Some(1), root.join("logo.png"), EntryKind::File, 3_000),
+        make_entry(
+            6,
+            Some(1),
+            root.join("bundle.tar.gz"),
+            EntryKind::File,
+            2_000,
+        ),
+        make_entry(7, Some(1), root.join("Makefile"), EntryKind::File, 1_000),
+    ];
+    let snapshot = Snapshot::new(
+        EntryId(1),
+        entries,
+        SnapshotTimes {
+            started_at: reference - Duration::from_secs(1),
+            finished_at: reference,
+            reference_at: reference,
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .unwrap();
+
+    let index = FileTypeIndex::new(&snapshot, EntryId(1), SuffixRules).unwrap();
+    let mut panel = TypePanel::new(index, ByteMetric::Apparent);
+    let area = Rect::new(0, 0, 60, 10);
+
+    // Nerd Font + UTF-8 renders per-extension Nerd Font v3 icons and falls back for NoExtension.
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal
+        .draw(|frame| {
+            panel.draw(
+                frame,
+                area,
+                TypePaint {
+                    focused: true,
+                    glyphs: Glyphs::Utf8,
+                    nerd_font: true,
+                    panel: Style::default(),
+                    focus: Style::default(),
+                },
+            );
+        })
+        .unwrap();
+    let lines = buffer_lines(terminal.backend().buffer(), area);
+    for (ext_label, expected_glyph) in [
+        (".rs", "\u{e68b}"),
+        (".py", "\u{e606}"),
+        (".ts", "\u{e628}"),
+        (".png", "\u{f1c5}"),
+        (".tar.gz", "\u{f410}"),
+        ("No extension", FileIcon::File.glyph(true)),
+    ] {
+        let y = find_row_y(&lines, ext_label, "TypePanel(nerd_font=true)");
+        assert!(
+            lines[usize::from(y)].contains(expected_glyph),
+            "TypePanel(nerd_font=true): expected {ext_label:?} row to contain {expected_glyph:?}, got {:?}",
+            lines[usize::from(y)]
+        );
+    }
+
+    // nerd_font: false renders ASCII tags cleanly.
+    let mut ascii_terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    ascii_terminal
+        .draw(|frame| {
+            panel.draw(
+                frame,
+                area,
+                TypePaint {
+                    focused: true,
+                    glyphs: Glyphs::Utf8,
+                    nerd_font: false,
+                    panel: Style::default(),
+                    focus: Style::default(),
+                },
+            );
+        })
+        .unwrap();
+    let ascii_buf = ascii_terminal.backend().buffer();
+    assert!(
+        ascii_buf
+            .content()
+            .iter()
+            .all(|cell| cell.symbol().is_ascii()),
+        "TypePanel(nerd_font=false) must render pure ASCII tags"
+    );
+}
+
+#[test]
+fn tui_map_app_wires_icon_style_into_tree_panel_and_defaults_to_emoji() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    assert_eq!(Options::default().resolved_icon_style(), IconStyle::Emoji);
+    assert_eq!(
+        Options {
+            icon_style: Some(IconStyle::Nerd),
+            ..Options::default()
+        }
+        .resolved_icon_style(),
+        IconStyle::Nerd
+    );
+
+    let fixture = nerd_tree_fixture();
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    let area = Rect::new(0, 0, 140, 26);
+    let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    // Default Options (icon_style: None) keeps deterministic Emoji icons in MapApp.
+    let mut default_app = MapApp::new(
+        &fixture.snapshot,
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    default_app.event(press(KeyCode::F(2)), area, 2.0).unwrap();
+    let mut default_term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    default_term
+        .draw(|frame| default_app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let default_lines = buffer_lines(default_term.backend().buffer(), area);
+    let git_default_y = find_row_y(&default_lines, ".git", "MapApp(default)");
+    assert!(
+        default_lines[usize::from(git_default_y)].contains("📁"),
+        "expected Emoji folder icon by default in MapApp, got {:?}",
+        default_lines[usize::from(git_default_y)]
+    );
+    let cargo_default_y = find_row_y(&default_lines, "Cargo.toml", "MapApp(default)");
+    assert!(
+        default_lines[usize::from(cargo_default_y)].contains("🔧"),
+        "expected Emoji config icon by default in MapApp, got {:?}",
+        default_lines[usize::from(cargo_default_y)]
+    );
+
+    // Explicit IconStyle::Nerd renders eza-style Nerd Font v3 icons with theme colors.
+    let mut nerd_app = MapApp::new(
+        &fixture.snapshot,
+        Options {
+            icon_style: Some(IconStyle::Nerd),
+            ..Options::default()
+        },
+        TerminalMapSource::new(palette),
+    );
+    nerd_app.event(press(KeyCode::F(2)), area, 2.0).unwrap();
+    let mut nerd_term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    nerd_term
+        .draw(|frame| nerd_app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let nerd_buf = nerd_term.backend().buffer();
+    let nerd_lines = buffer_lines(nerd_buf, area);
+    let nerd_screen = nerd_lines.join("\n");
+
+    assert!(
+        nerd_screen.contains("\u{e5fb} .git"),
+        "expected Nerd .git dir icon in MapApp tree pane:\n{nerd_screen}"
+    );
+    assert!(
+        nerd_screen.contains("\u{f08de} src"),
+        "expected Nerd src dir icon in MapApp tree pane:\n{nerd_screen}"
+    );
+    assert!(
+        nerd_screen.contains("\u{e68b} Cargo.toml"),
+        "expected Nerd Cargo.toml icon in MapApp tree pane:\n{nerd_screen}"
+    );
+    assert!(
+        nerd_screen.contains("\u{f1c5} logo.png"),
+        "expected Nerd logo.png icon in MapApp tree pane:\n{nerd_screen}"
+    );
+
+    // Verify theme foreground color is applied to unselected Nerd icon in MapApp.
+    let logo_y = find_row_y(&nerd_lines, "logo.png", "MapApp(Nerd)");
+    let logo_x = find_symbol_x(nerd_buf, area, logo_y, "\u{f1c5}", "MapApp(Nerd)");
+    assert_eq!(
+        nerd_buf[(logo_x, logo_y)].fg,
+        palette.icon_ratatui(IconColor::Magenta).fg.unwrap(),
+        "MapApp(Nerd) should pass palette into TreeWidget::render_with_icons"
+    );
 }

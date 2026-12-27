@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    ffi::OsStr,
     path::PathBuf,
 };
 
@@ -746,12 +747,17 @@ impl TypePanel {
             let y = area.y + 1 + offset as u16;
             let marker = if is_marked { '*' } else { ' ' };
             let arrow = if cursor { '>' } else { ' ' };
-            let label = format!(
-                "{arrow}{marker} {} {}",
-                row.icon
-                    .glyph(paint.nerd_font && paint.glyphs == Glyphs::Utf8),
-                key.label(paint.glyphs),
-            );
+            let icon = if paint.nerd_font && paint.glyphs == Glyphs::Utf8 {
+                row.key
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .and_then(crate::file_type::nerd_for_extension)
+                    .map(|resolved| resolved.glyph)
+                    .unwrap_or_else(|| row.icon.glyph(true))
+            } else {
+                row.icon.glyph(false)
+            };
+            let label = format!("{arrow}{marker} {icon} {}", key.label(paint.glyphs));
             let style = if cursor && paint.focused {
                 header_style.add_modifier(Modifier::REVERSED)
             } else {
