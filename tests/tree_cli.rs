@@ -51,6 +51,7 @@ fn binary(cwd: &Path) -> Command {
         .env("USERPROFILE", cwd.join("home"))
         .env("PROGRAMDATA", cwd.join("programdata"))
         .env("APPDATA", cwd.join("appdata"))
+        .env("LOCALAPPDATA", cwd.join("localappdata"))
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE")
@@ -329,7 +330,9 @@ impl TreeFixture {
 
 fn populate_index(root: &Path, database: &Path) -> Index {
     let index = Index::open(database).unwrap();
-    let update = index.scan(root, |_| ControlFlow::Continue(())).unwrap();
+    let update = index
+        .scan_with_method(root, false, |_| ControlFlow::Continue(()))
+        .unwrap();
     index.commit(&[update]).unwrap();
     index
 }
@@ -399,43 +402,99 @@ fn create_zip_archive(rows: &[(&[u8], &[u8])]) -> Vec<u8> {
     zip.finish().unwrap()
 }
 
-/// Normalize a tree's body rows into `(size_value_without_partial, tail_after_bar_and_pct)`
+/// Normalize a tree's body rows into `(size_without_partial, pct, bar, connectors_and_name)`
 /// so walk (`Coverage::Complete`) and unfenced NTFS MFT (`Coverage::Partial`) outputs can
-/// be compared structurally with exact size-value parity.
+/// be compared structurally with exact size, percentage, bar, depth, and connector parity.
 #[cfg(any(windows, target_os = "linux"))]
-fn normalized_tree_structure(text: &str) -> (String, Vec<(String, String)>) {
+fn normalized_tree_structure(text: &str) -> (String, Vec<(String, String, String, String)>) {
+    fn split_at_chars(text: &str, count: usize) -> (&str, &str) {
+        match text.char_indices().nth(count) {
+            Some((idx, _)) => text.split_at(idx),
+            None => (text, ""),
+        }
+    }
+
+    fn is_bar_char(ch: char) -> bool {
+        matches!(
+            ch,
+            '█' | '▏' | '▎' | '▍' | '▌' | '▋' | '▊' | '▉' | '░' | '#' | '-'
+        )
+    }
+
     let mut lines = text.lines();
     let header = lines
         .next()
         .unwrap_or("")
         .replace(" · partial coverage", "")
         .replace(" | partial coverage", "");
-    let rows = lines
+    let body: Vec<&str> = lines.collect();
+    let Some(&root_line) = body.first() else {
+        return (header, Vec::new());
+    };
+
+    // Derive fixed leading prefix column widths from the root entry row:
+    // `<size>  <pct(4)>  [<bar>  ]<tail>`
+    let first_non_space = root_line
+        .find(|ch: char| ch != ' ')
+        .expect("root row must contain size column");
+    let size_end = root_line[first_non_space..]
+        .find("  ")
+        .map(|offset| first_non_space + offset)
+        .expect("root row must separate size column with two spaces");
+    let size_width = root_line[..size_end].chars().count();
+
+    let (_, after_size) = split_at_chars(root_line, size_width);
+    let after_sep1 = after_size
+        .strip_prefix("  ")
+        .expect("expected two-space separator after size");
+    let (_pct, after_pct) = split_at_chars(after_sep1, 4);
+    let after_sep2 = after_pct
+        .strip_prefix("  ")
+        .expect("expected two-space separator after percentage");
+
+    let bar_chars = after_sep2.chars().take_while(|&ch| is_bar_char(ch)).count();
+    let bar_width = if bar_chars > 0 && split_at_chars(after_sep2, bar_chars).1.starts_with("  ") {
+        Some(bar_chars)
+    } else {
+        None
+    };
+    let prefix_chars = size_width + 2 + 4 + 2 + bar_width.map_or(0, |width| width + 2);
+
+    let rows = body
+        .into_iter()
         .map(|line| {
-            let trimmed = line.trim_start();
-            // Omitted-count row (`… N more` or `... N more`) has no size prefix.
-            if trimmed.starts_with('├')
-                || trimmed.starts_with('└')
-                || trimmed.starts_with('│')
-                || trimmed.starts_with("|--")
-                || trimmed.starts_with("`--")
-                || trimmed.starts_with('|')
-                || trimmed.starts_with('…')
-                || trimmed.starts_with("...")
-            {
-                return (String::new(), trimmed.to_owned());
+            let (prefix, tail_if_more) = split_at_chars(line, prefix_chars);
+            if prefix.chars().count() == prefix_chars && prefix.chars().all(|ch| ch == ' ') {
+                // Omitted-count row (`… N more` or `... N more`) has blank prefix columns;
+                // preserve any ancestor guide spaces after the fixed prefix.
+                return (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    tail_if_more.to_owned(),
+                );
             }
-            // Entry row columns are separated by double spaces:
-            // `<size>  <pct>  <bar>  <connectors+icon+name>` (or without bar if `--no-bars`).
-            let parts: Vec<&str> = trimmed.split("  ").filter(|s| !s.is_empty()).collect();
-            let size = parts
-                .first()
-                .copied()
-                .unwrap_or("")
-                .trim_end_matches(" partial")
-                .to_owned();
-            let tail = parts.last().copied().unwrap_or("").to_owned();
-            (size, tail)
+
+            let (size_col, rest) = split_at_chars(line, size_width);
+            let rest = rest
+                .strip_prefix("  ")
+                .unwrap_or_else(|| panic!("missing separator after size in row: {line:?}"));
+            let (pct_col, rest) = split_at_chars(rest, 4);
+            let rest = rest
+                .strip_prefix("  ")
+                .unwrap_or_else(|| panic!("missing separator after pct in row: {line:?}"));
+            let (bar_col, tail) = if let Some(width) = bar_width {
+                let (bar, after_bar) = split_at_chars(rest, width);
+                let tail = after_bar
+                    .strip_prefix("  ")
+                    .unwrap_or_else(|| panic!("missing separator after bar in row: {line:?}"));
+                (bar.to_owned(), tail.to_owned())
+            } else {
+                (String::new(), rest.to_owned())
+            };
+
+            let size = size_col.trim().trim_end_matches(" partial").to_owned();
+            (size, pct_col.to_owned(), bar_col, tail)
         })
         .collect();
     (header, rows)
@@ -978,6 +1037,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
             "--index-file",
             db_str,
             "--refresh-index",
+            "--scan-method",
+            "walk",
             "--metric",
             "apparent",
             "--glyphs",
@@ -1340,6 +1401,334 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
         .unwrap();
         assert_eq!(actual, walk_utf8);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_path() {
+    struct BusyRefresh(PathBuf);
+
+    impl Refresh for BusyRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Busy
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+
+    let indexed_root = temp.path().join("indexed_root");
+    let unindexed_outside = temp.path().join("unindexed_outside");
+    fs::create_dir_all(&indexed_root).unwrap();
+    fs::create_dir_all(&unindexed_outside).unwrap();
+    write_sized_file(&indexed_root.join("tracked.txt"), 4_096, b't', day_time(20)).unwrap();
+    write_png_file(
+        &unindexed_outside.join("outside_magic"),
+        8_192,
+        day_time(25),
+    )
+    .unwrap();
+
+    let indexed_root = dunce::canonicalize(&indexed_root).unwrap();
+    let unindexed_outside = dunce::canonicalize(&unindexed_outside).unwrap();
+
+    let db = temp.path().join("index.sqlite3");
+    let index = populate_index(&indexed_root, &db);
+
+    // Create an unindexed subdirectory under the configured root AFTER committing the index so
+    // `service_is_live` returns `true` (`ServerLive`), exercising `open_server_tree`'s fallback.
+    let unindexed_child = indexed_root.join("newly_created");
+    fs::create_dir(&unindexed_child).unwrap();
+    write_png_file(&unindexed_child.join("fresh_magic"), 6_144, day_time(30)).unwrap();
+
+    let api = Api::new(index.clone(), Arc::new(BusyRefresh(indexed_root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}", bound.addresses()[0]);
+    let server_task = tokio::spawn(bound.serve(std::future::pending()));
+
+    // 1. Default auto-mode (`zdirstat tree <unindexed_outside>`) with neither `--indexed` nor
+    //    `--indexed=false` against a live server whose configured scope excludes the directory:
+    //    falls back cleanly to local scan with exit 0.
+    {
+        let cwd = cwd.clone();
+        let outside = unindexed_outside.clone();
+        let endpoint = endpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            let out = binary(&cwd)
+                .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                .args([
+                    "tree",
+                    "--scan-method",
+                    "walk",
+                    "--metric",
+                    "apparent",
+                    "--glyphs",
+                    "utf8",
+                ])
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert_success(&out);
+            let text = stdout_str(&out);
+            assert!(
+                find_line(&text, "outside_magic").contains("📷 outside_magic"),
+                "expected local scan fallback with magic-byte icon:\n{text}"
+            );
+            assert!(find_line(&text, "outside_magic").contains("8.0 KiB"));
+        })
+        .await
+        .unwrap();
+    }
+
+    // 2. Default auto-mode against an unindexed child INSIDE the server's configured scope
+    //    (`ZDIRSTAT_ENDPOINT` -> `service_is_live` == true -> `ServerLive` -> local fallback).
+    {
+        let cwd = cwd.clone();
+        let child = unindexed_child.clone();
+        let endpoint = endpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            let out = binary(&cwd)
+                .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                .args([
+                    "tree",
+                    "--scan-method",
+                    "walk",
+                    "--metric",
+                    "apparent",
+                    "--glyphs",
+                    "utf8",
+                ])
+                .arg(&child)
+                .output()
+                .unwrap();
+            assert_success(&out);
+            let text = stdout_str(&out);
+            assert!(
+                find_line(&text, "fresh_magic").contains("📷 fresh_magic"),
+                "expected ServerLive fallback to local scan with magic-byte icon:\n{text}"
+            );
+            assert!(find_line(&text, "fresh_magic").contains("6.0 KiB"));
+
+            // Also verify bare `zdirstat tree <unindexed_child>` with zero extra flags exits 0.
+            let bare = binary(&cwd)
+                .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                .arg("tree")
+                .arg(&child)
+                .output()
+                .unwrap();
+            assert!(
+                bare.status.success(),
+                "bare auto-mode tree failed:\nstderr:\n{}",
+                String::from_utf8_lossy(&bare.stderr)
+            );
+            assert!(stdout_str(&bare).contains("fresh_magic"));
+        })
+        .await
+        .unwrap();
+    }
+
+    server_task.abort();
+}
+
+#[test]
+fn pre_subcommand_flags_post_tree_overrides_conflicts_collision_and_default_cwd() {
+    let fixture = TreeFixture::new();
+    let root = fixture.root();
+    let cwd = fixture.env_cwd();
+
+    // Baseline: explicit post-`tree` apparent ASCII walk.
+    let baseline = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "ascii",
+            "--depth",
+            "2",
+        ],
+        root,
+    );
+    assert_success(&baseline);
+    let expected = stdout_str(&baseline);
+
+    // Pre-subcommand shared flags forwarded into `tree`.
+    let pre_flags = binary(cwd)
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "ascii",
+            "tree",
+            "--depth",
+            "2",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&pre_flags);
+    assert_eq!(stdout_str(&pre_flags), expected);
+
+    // Post-`tree` flags override pre-subcommand shared flags.
+    let overridden = binary(cwd)
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "allocated",
+            "--glyphs",
+            "utf8",
+            "tree",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "ascii",
+            "--depth",
+            "2",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&overridden);
+    assert_eq!(stdout_str(&overridden), expected);
+
+    // Cross-boundary conflict (`--server` before `tree` + `--index-file` after `tree`) exits 2.
+    let conflict = binary(cwd)
+        .args([
+            "--server",
+            "http://127.0.0.1:1",
+            "tree",
+            "--index-file",
+            "foo.sqlite",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        conflict.status.code(),
+        Some(2),
+        "expected exit code 2 for cross-boundary conflict, got {conflict:?}"
+    );
+    assert!(conflict.stdout.is_empty());
+    assert!(!conflict.stderr.is_empty());
+
+    // Positional directory named `tree` with root-only `--age birth` runs the root map,
+    // NOT the `tree` subcommand.
+    let collision_parent = tempfile::tempdir().unwrap();
+    let named_tree = collision_parent.path().join("tree");
+    fs::create_dir(&named_tree).unwrap();
+    write_sized_file(&named_tree.join("payload.bin"), 8_192, b'p', day_time(50)).unwrap();
+
+    let collision = binary(cwd)
+        .current_dir(collision_parent.path())
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--age",
+            "birth",
+            "tree",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&collision);
+    let collision_text = stdout_str(&collision);
+    assert!(
+        !collision_text.contains("sort: size"),
+        "expected root map output, not `tree` subcommand:\n{collision_text}"
+    );
+    assert!(
+        collision_text.contains("payload.bin") || collision_text.contains("birth"),
+        "expected root map output for directory named `tree`:\n{collision_text}"
+    );
+
+    // Default-`.` invocation (`zdirstat tree --indexed=false`) with `current_dir` at fixture root.
+    let dot_out = binary(cwd)
+        .current_dir(root)
+        .args([
+            "tree",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--depth",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&dot_out);
+    let dot_text = stdout_str(&dot_out);
+    assert!(dot_text.contains("sparse.bin"), "{dot_text}");
+    assert!(dot_text.contains("archives/"), "{dot_text}");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn normalized_tree_structure_preserves_pct_bars_and_nested_connectors() {
+    let walk = "\
+/tmp/workspace · apparent · sort: size · depth 4
+4.2 MiB  100%  ████████████  workspace/
+4.0 MiB   95%  ███████████▍  ├── sparse.bin
+ 12 KiB   <1%  ░░░░░░░░░░░░  ├── src/
+ 12 KiB   <1%  ░░░░░░░░░░░░  │   ├── core/
+ 12 KiB   <1%  ░░░░░░░░░░░░  │   │   └── deep/
+ 12 KiB   <1%  ░░░░░░░░░░░░  │   │       └── leaf.rs
+    0 B    0%  ░░░░░░░░░░░░  │   └── original.rs (hardlink)
+                             │   └── … 7 more
+    0 B    0%  ░░░░░░░░░░░░  └── empty_dir/
+";
+    let mft = "\
+/tmp/workspace · apparent · sort: size · depth 4 · partial coverage
+4.2 MiB partial  100%  ████████████  workspace/
+        4.0 MiB   95%  ███████████▍  ├── sparse.bin
+ 12 KiB partial   <1%  ░░░░░░░░░░░░  ├── src/
+ 12 KiB partial   <1%  ░░░░░░░░░░░░  │   ├── core/
+ 12 KiB partial   <1%  ░░░░░░░░░░░░  │   │   └── deep/
+         12 KiB   <1%  ░░░░░░░░░░░░  │   │       └── leaf.rs
+            0 B    0%  ░░░░░░░░░░░░  │   └── original.rs (hardlink)
+                                     │   └── … 7 more
+    0 B partial    0%  ░░░░░░░░░░░░  └── empty_dir/
+";
+    let norm_walk = normalized_tree_structure(walk);
+    let norm_mft = normalized_tree_structure(mft);
+    assert_eq!(norm_mft, norm_walk);
+    assert_eq!(
+        norm_walk.1[5],
+        (
+            "12 KiB".to_owned(),
+            " <1%".to_owned(),
+            "░░░░░░░░░░░░".to_owned(),
+            "│   │       └── leaf.rs".to_owned(),
+        )
+    );
+    assert_eq!(
+        norm_walk.1[7],
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            "│   └── … 7 more".to_owned(),
+        )
+    );
 }
 
 // ============================================================================
@@ -2285,9 +2674,9 @@ fn hostile_control_chars_wide_unicode_and_non_utf8_filenames_are_safely_escaped(
 
     let non_utf8_created = match fs::write(root.join(OsStr::from_bytes(b"raw-\xff.rs")), b"raw") {
         Ok(()) => true,
-        // APFS on macOS rejects invalid UTF-8 filenames with EILSEQ (errno 92).
-        #[cfg(target_os = "macos")]
-        Err(error) if error.raw_os_error() == Some(92) => false,
+        // Filesystems such as macOS APFS or ZFS (`utf8only=on`) reject invalid UTF-8
+        // filenames with EILSEQ.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
         Err(error) => panic!("failed to create non-UTF-8 test file: {error}"),
     };
 
