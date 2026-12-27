@@ -62,11 +62,38 @@ impl Deref for EffectiveMatches<'_> {
 }
 
 /// Forward explicitly-passed shared root flags into `tree` when they were not
-/// explicitly overridden after the `tree` subcommand.
+/// explicitly overridden after the `tree` subcommand. Rejects any root `path`
+/// or root-only flag supplied alongside `tree`.
 pub(crate) fn merge_root_options<'a>(
     root: &ArgMatches,
     tree: &'a ArgMatches,
-) -> Result<EffectiveMatches<'a>, String> {
+    styles: clap_builder::builder::Styles,
+) -> Result<EffectiveMatches<'a>, clap_builder::Error> {
+    if root.value_source("path") == Some(ValueSource::CommandLine) {
+        let path = root
+            .get_one::<PathBuf>("path")
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        return Err(command().bin_name("zdirstat tree").styles(styles).error(
+            clap_builder::error::ErrorKind::ArgumentConflict,
+            format!(
+                "unexpected path '{path}' before 'tree' subcommand; pass PATH after 'tree' or use '--' before a directory named 'tree'"
+            ),
+        ));
+    }
+    for id in root.ids() {
+        let id = id.as_str();
+        if id == "indexed-selection" || SHARED_ROOT_FLAGS.contains(&id) {
+            continue;
+        }
+        if root.value_source(id) == Some(ValueSource::CommandLine) {
+            return Err(command().bin_name("zdirstat tree").styles(styles).error(
+                clap_builder::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--{id}' cannot be used with the 'tree' subcommand"),
+            ));
+        }
+    }
+
     let any_root_shared = SHARED_ROOT_FLAGS
         .iter()
         .any(|id| root.value_source(id) == Some(ValueSource::CommandLine));
@@ -84,7 +111,7 @@ pub(crate) fn merge_root_options<'a>(
         }
     };
 
-    let mut argv: Vec<OsString> = vec![OsString::from("tree")];
+    let mut argv: Vec<OsString> = vec![OsString::from("zdirstat tree")];
 
     if tree.value_source("depth") == Some(ValueSource::CommandLine)
         && let Some(depth) = tree.get_one::<usize>("depth")
@@ -149,9 +176,10 @@ pub(crate) fn merge_root_options<'a>(
     }
 
     command()
+        .bin_name("zdirstat tree")
+        .styles(styles)
         .try_get_matches_from(argv)
         .map(EffectiveMatches::Owned)
-        .map_err(|error| error.to_string().trim().to_owned())
 }
 
 pub(crate) fn command() -> Command {
@@ -350,6 +378,7 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
                         &scope,
                         tree_options,
                         resolved_appearance,
+                        true,
                     )?;
                     (tree, false, None)
                 }
@@ -449,7 +478,8 @@ fn open_server_tree(
     explicit_remote: bool,
 ) -> Result<(BoundedTree, bool, Option<api_cli::CatchUp>), FrameError> {
     if let Some((client, scope)) = crate::select_direct_server(config, options, root)? {
-        let tree = build_remote_mft_tree(options, &client, &scope, tree_options, appearance)?;
+        let tree =
+            build_remote_mft_tree(options, &client, &scope, tree_options, appearance, false)?;
         return Ok((tree, false, None));
     }
     let client = api_cli::client(config, options)?;
@@ -565,9 +595,14 @@ fn build_remote_mft_tree(
     scope: &Path,
     tree_options: TreeOptions,
     appearance: Appearance,
+    streamed_only: bool,
 ) -> Result<BoundedTree, FrameError> {
     let (progress, animation) = api_cli::loading(options, LoadingKind::RemoteMftRoot);
-    let tree = tui::build_direct_mft_tree(client, scope, tree_options, progress.as_ref())?;
+    let tree = if streamed_only {
+        tui::build_direct_mft_tree_streamed(client, scope, tree_options, progress.as_ref())?
+    } else {
+        tui::build_direct_mft_tree(client, scope, tree_options, progress.as_ref())?
+    };
     drop(animation);
     crate::diagnostic(
         appearance,
@@ -620,8 +655,16 @@ fn open_local_snapshot(
     {
         return match zdirstat::archive::open_archive(&canonical) {
             Ok(Some(snapshot)) => Ok(snapshot),
-            Ok(None) => zdirstat::scan::reconcile::single_file_snapshot(&canonical)
-                .map_err(FrameError::from),
+            Ok(None) | Err(zdirstat::archive::ArchiveError::Unsupported(_)) => {
+                zdirstat::scan::reconcile::single_file_snapshot(&canonical)
+                    .map_err(FrameError::from)
+            }
+            Err(zdirstat::archive::ArchiveError::Io(ref error))
+                if error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                zdirstat::scan::reconcile::single_file_snapshot(&canonical)
+                    .map_err(FrameError::from)
+            }
             Err(error) => Err(format!("open {canonical:?}: {error}").into()),
         };
     }
@@ -710,44 +753,67 @@ enum RemotePagedTree {
 }
 
 fn directory_mutated_locally(directory: &zdirstat::snapshot::Entry) -> bool {
-    let Ok((live, issues)) = zdirstat::scan::reconcile::observe_single_path(&directory.path) else {
-        return false;
-    };
-    issues.is_empty()
-        && live.kind == zdirstat::snapshot::EntryKind::Directory
-        && live.object == directory.object
-        && live.modified_at != directory.modified_at
+    !matches!(
+        zdirstat::scan::reconcile::observe_single_path(&directory.path),
+        Ok((live, issues))
+            if issues.is_empty()
+                && live.kind == zdirstat::snapshot::EntryKind::Directory
+                && live.object == directory.object
+                && live.modified_at == directory.modified_at
+    )
 }
 
 fn fetch_remote_scoped_issues(
     client: &api::Client,
     runtime: &tokio::runtime::Runtime,
     source_root: &Path,
+    pinned_revision: Option<zdirstat::index::Revision>,
     scope: &Path,
 ) -> Vec<ScanIssue> {
-    let Ok(status) = runtime.block_on(client.status()) else {
-        return Vec::new();
+    let filter_issues = |issues: Vec<ScanIssue>| -> Vec<ScanIssue> {
+        let simplified_scope = dunce::simplified(scope);
+        issues
+            .into_iter()
+            .filter(|issue| dunce::simplified(&issue.path).starts_with(simplified_scope))
+            .collect()
     };
+
+    if let Some(revision) = pinned_revision
+        && revision != zdirstat::index::Revision(0)
+    {
+        let request = api::IndexReportRequest {
+            root: source_root.to_path_buf(),
+            revision,
+        };
+        match runtime.block_on(client.index_report(&request)) {
+            Ok(report) => return filter_issues(report.issues),
+            Err(error) if error.watermark_changed() => {}
+            Err(_) => return Vec::new(),
+        }
+    }
+
     let expected_root = dunce::simplified(source_root);
-    let Some(root_status) = status.roots.iter().find(|entry| {
-        entry.revision != zdirstat::index::Revision(0)
-            && dunce::simplified(&entry.root) == expected_root
-    }) else {
-        return Vec::new();
-    };
-    let request = api::IndexReportRequest {
-        root: root_status.root.clone(),
-        revision: root_status.revision,
-    };
-    let Ok(report) = runtime.block_on(client.index_report(&request)) else {
-        return Vec::new();
-    };
-    let simplified_scope = dunce::simplified(scope);
-    report
-        .issues
-        .into_iter()
-        .filter(|issue| dunce::simplified(&issue.path).starts_with(simplified_scope))
-        .collect()
+    for attempt in 0..3 {
+        let Ok(status) = runtime.block_on(client.status()) else {
+            return Vec::new();
+        };
+        let Some(root_status) = status.roots.iter().find(|entry| {
+            entry.revision != zdirstat::index::Revision(0)
+                && dunce::simplified(&entry.root) == expected_root
+        }) else {
+            return Vec::new();
+        };
+        let request = api::IndexReportRequest {
+            root: root_status.root.clone(),
+            revision: root_status.revision,
+        };
+        match runtime.block_on(client.index_report(&request)) {
+            Ok(report) => return filter_issues(report.issues),
+            Err(error) if error.watermark_changed() && attempt < 2 => continue,
+            Err(_) => return Vec::new(),
+        }
+    }
+    Vec::new()
 }
 
 fn try_remote_paged_tree(
@@ -815,12 +881,17 @@ fn try_remote_paged_tree(
         );
         match build_tree(&mut source, tree_options) {
             Ok(tree) => {
-                let issues = fetch_remote_scoped_issues(
-                    client,
-                    runtime,
-                    &selected.source.path,
-                    &selected.directory.path,
-                );
+                let issues = if selected.directory.coverage == Coverage::Complete {
+                    Vec::new()
+                } else {
+                    fetch_remote_scoped_issues(
+                        client,
+                        runtime,
+                        &selected.source.path,
+                        Some(selected.revision),
+                        &selected.directory.path,
+                    )
+                };
                 progress.finish();
                 drop(animation);
                 if selected.directory.coverage != Coverage::Complete {
@@ -1166,6 +1237,118 @@ mod tests {
             open_local_snapshot(&matches, &file, Glyphs::Utf8, ByteMetric::Allocated).unwrap();
         assert_eq!(file_snap.root().kind, zdirstat::snapshot::EntryKind::File);
         assert_eq!(file_snap.entries().len(), 1);
+
+        // Non-tar compressed files (.log.gz, .zst) fall back to single-file snapshots.
+        let log_gz = temp.path().join("app.log.gz");
+        {
+            use flate2::{Compression, write::GzEncoder};
+            let out = std::fs::File::create(&log_gz).unwrap();
+            let mut encoder = GzEncoder::new(out, Compression::default());
+            encoder
+                .write_all(b"plain log line 1\nplain log line 2\n")
+                .unwrap();
+            encoder.finish().unwrap();
+        }
+        let gz_snap =
+            open_local_snapshot(&matches, &log_gz, Glyphs::Utf8, ByteMetric::Allocated).unwrap();
+        assert_eq!(gz_snap.root().kind, zdirstat::snapshot::EntryKind::File);
+        assert!(gz_snap.archive().is_none());
+        assert_eq!(gz_snap.entries().len(), 1);
+
+        let zst_file = temp.path().join("backup.tar.zst");
+        std::fs::write(&zst_file, b"\x28\xb5\x2f\xfd\x00\x00\x00\x00").unwrap();
+        let zst_snap =
+            open_local_snapshot(&matches, &zst_file, Glyphs::Utf8, ByteMetric::Allocated).unwrap();
+        assert_eq!(zst_snap.root().kind, zdirstat::snapshot::EntryKind::File);
+        assert!(zst_snap.archive().is_none());
+
+        // Genuinely corrupt supported archives still return an error.
+        let corrupt_zip = temp.path().join("broken.zip");
+        std::fs::write(&corrupt_zip, b"PK\x03\x04not-a-valid-zip").unwrap();
+        assert!(
+            open_local_snapshot(&matches, &corrupt_zip, Glyphs::Utf8, ByteMetric::Allocated)
+                .is_err(),
+            "corrupt supported archive must remain an error"
+        );
+
+        // Unreadable regular file (chmod 000 on Unix) falls back to single-file snapshot.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+                }
+            }
+            // SAFETY: geteuid has no arguments or side effects.
+            if unsafe { libc::geteuid() } != 0 {
+                let unreadable = temp.path().join("secret.txt");
+                std::fs::write(&unreadable, b"top secret").unwrap();
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let _guard = RestoreMode(unreadable.clone());
+                let snap =
+                    open_local_snapshot(&matches, &unreadable, Glyphs::Utf8, ByteMetric::Allocated)
+                        .unwrap();
+                assert_eq!(snap.root().kind, zdirstat::snapshot::EntryKind::File);
+                assert!(snap.archive().is_none());
+                assert_eq!(snap.entries().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn directory_mutated_locally_detects_deletion_replacement_recreation_and_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap().join("watched");
+        std::fs::create_dir(&dir).unwrap();
+
+        let matches = command().try_get_matches_from(["tree"]).unwrap();
+        let recorded = open_local_snapshot(&matches, &dir, Glyphs::Utf8, ByteMetric::Allocated)
+            .unwrap()
+            .root()
+            .clone();
+        assert_eq!(recorded.kind, zdirstat::snapshot::EntryKind::Directory);
+
+        // 1. Unchanged directory reports false.
+        assert!(!directory_mutated_locally(&recorded));
+
+        // 2. Recreated directory with a distinct object identity reports true even if
+        //    modified_at matches.
+        let replacement_dir = temp.path().join("replacement");
+        std::fs::create_dir(&replacement_dir).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&replacement_dir, &dir).unwrap();
+        let (recreated_live, issues) =
+            zdirstat::scan::reconcile::observe_single_path(&dir).unwrap();
+        assert!(issues.is_empty());
+        assert_ne!(
+            recreated_live.object, recorded.object,
+            "simultaneous directory creation + rename must yield a distinct object identity"
+        );
+        let mut same_mtime_recorded = recorded.clone();
+        same_mtime_recorded.modified_at = recreated_live.modified_at;
+        assert!(
+            directory_mutated_locally(&same_mtime_recorded),
+            "recreated directory with different object identity must be treated as mutated"
+        );
+
+        // 3. Directory replaced by a regular file reports true.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"now a file").unwrap();
+        assert!(
+            directory_mutated_locally(&recorded),
+            "directory replaced by a file must be treated as mutated"
+        );
+
+        // 4. Deleted directory reports true.
+        std::fs::remove_file(&dir).unwrap();
+        assert!(
+            directory_mutated_locally(&recorded),
+            "deleted directory must be treated as mutated"
+        );
     }
 
     #[test]
@@ -1302,10 +1485,11 @@ mod tests {
 
     #[test]
     fn merge_root_options_forwards_shared_flags_respects_overrides_and_checks_conflicts() {
-        let parse_pair = |argv: &[&str]| -> Result<ArgMatches, String> {
+        let parse_pair = |argv: &[&str]| -> Result<ArgMatches, clap_builder::Error> {
             let root = crate::command().try_get_matches_from(argv).unwrap();
             let (_, tree) = root.subcommand().expect("tree subcommand");
-            merge_root_options(&root, tree).map(|effective| (*effective).clone())
+            merge_root_options(&root, tree, clap_builder::builder::Styles::plain())
+                .map(|effective| (*effective).clone())
         };
 
         // Forwarding pre-subcommand shared flags into `tree` preserves defaults for unmentioned flags.
@@ -1429,7 +1613,8 @@ mod tests {
             Some(&PathBuf::from("custom.sqlite"))
         );
 
-        // Cross-boundary conflict (`--server` before `tree`, `--index-file` after `tree`) is rejected.
+        // Cross-boundary conflict (`--server` before `tree`, `--index-file` after `tree`) is rejected
+        // with a clean `zdirstat tree` usage line.
         let conflict = parse_pair(&[
             "zdirstat",
             "--server",
@@ -1438,8 +1623,27 @@ mod tests {
             "--index-file",
             "custom.sqlite",
             ".",
-        ]);
-        assert!(conflict.is_err(), "expected cross-boundary conflict error");
+        ])
+        .unwrap_err();
+        assert!(
+            conflict.to_string().contains("Usage: zdirstat tree"),
+            "expected 'Usage: zdirstat tree' in conflict error:\n{conflict}"
+        );
+
+        // Root positional path or root-only flags alongside `tree` are also rejected cleanly.
+        let root_path_err = parse_pair(&["zdirstat", "dir1", "tree"]).unwrap_err();
+        assert!(
+            root_path_err.to_string().contains("unexpected path 'dir1'"),
+            "expected root path rejection:\n{root_path_err}"
+        );
+        assert!(root_path_err.to_string().contains("Usage: zdirstat tree"));
+
+        let root_tui_err = parse_pair(&["zdirstat", "--tui", "tree"]).unwrap_err();
+        assert!(
+            root_tui_err.to_string().contains("--tui"),
+            "expected root-only flag rejection:\n{root_tui_err}"
+        );
+        assert!(root_tui_err.to_string().contains("Usage: zdirstat tree"));
     }
 
     #[test]
@@ -1659,16 +1863,28 @@ mod tests {
         let client = api::Client::new(&endpoint, None, None).unwrap();
 
         // Scoped scan issues include only `sub_a` issues when scoped to `sub_a`,
-        // and both when scoped to `indexed_root`.
+        // and both when scoped to `indexed_root`, using both pinned revision and
+        // stale-revision retry fallback.
         #[cfg(unix)]
         if blocked_guards.is_some() {
-            let scoped_a = fetch_remote_scoped_issues(&client, &runtime, &indexed_root, &sub_a);
+            let status = runtime.block_on(client.status()).unwrap();
+            let pinned = Some(status.watermark);
+
+            let scoped_a =
+                fetch_remote_scoped_issues(&client, &runtime, &indexed_root, pinned, &sub_a);
             assert_eq!(scoped_a.len(), 1);
             assert_eq!(scoped_a[0].path, sub_a.join("blocked_a"));
 
             let scoped_root =
-                fetch_remote_scoped_issues(&client, &runtime, &indexed_root, &indexed_root);
+                fetch_remote_scoped_issues(&client, &runtime, &indexed_root, pinned, &indexed_root);
             assert_eq!(scoped_root.len(), 2);
+
+            // Stale pinned revision recovers via status + retry instead of returning empty.
+            let stale = Some(zdirstat::index::Revision(status.watermark.0 + 99));
+            let recovered =
+                fetch_remote_scoped_issues(&client, &runtime, &indexed_root, stale, &sub_a);
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].path, sub_a.join("blocked_a"));
         }
 
         // Unindexed directories (both outside root and newly created under root) return `Unindexed`.

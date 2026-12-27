@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap},
+    collections::{BTreeSet, BinaryHeap, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -437,12 +437,30 @@ impl PartialOrd for BestFirstCandidate {
 
 impl Ord for BestFirstCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Invert comparison so the highest-ranked entry according to `compare_entries`
-        // pops first from Rust's max-heap `BinaryHeap`.
+        // Ascending best-first order so `BTreeSet::pop_first` yields the highest-ranked
+        // candidate and `BTreeSet::pop_last` evicts the worst candidate beyond `remaining`.
+        // Tie-break by `entry.id` so distinct entries never collide in the set.
         self.sort
-            .compare_entries(&other.entry, &self.entry, self.metric)
-            .then_with(|| other.depth.cmp(&self.depth))
-            .then_with(|| other.parent.cmp(&self.parent))
+            .compare_entries(&self.entry, &other.entry, self.metric)
+            .then_with(|| self.depth.cmp(&other.depth))
+            .then_with(|| self.parent.cmp(&other.parent))
+            .then_with(|| self.entry.id.cmp(&other.entry.id))
+    }
+}
+
+fn push_bounded_candidate(
+    frontier: &mut BTreeSet<BestFirstCandidate>,
+    candidate: BestFirstCandidate,
+    remaining: usize,
+) {
+    if remaining == 0 {
+        return;
+    }
+    if frontier.len() < remaining {
+        frontier.insert(candidate);
+    } else if frontier.last().is_some_and(|worst| candidate < *worst) {
+        frontier.pop_last();
+        frontier.insert(candidate);
     }
 }
 
@@ -495,7 +513,7 @@ pub fn build_tree<S: TreeDirectorySource>(
 
     let mut total_children: HashMap<EntryId, u64> = HashMap::new();
     let mut selected_children: HashMap<EntryId, Vec<(Entry, PathBuf)>> = HashMap::new();
-    let mut heap: BinaryHeap<BestFirstCandidate> = BinaryHeap::new();
+    let mut frontier: BTreeSet<BestFirstCandidate> = BTreeSet::new();
 
     let root_page = source.children(
         root.id,
@@ -505,18 +523,22 @@ pub fn build_tree<S: TreeDirectorySource>(
     )?;
     total_children.insert(root.id, root_page.total);
     for child in root_page.entries {
-        heap.push(BestFirstCandidate {
-            parent: root.id,
-            entry: child,
-            depth: 1,
-            sort: options.sort,
-            metric: effective,
-        });
+        push_bounded_candidate(
+            &mut frontier,
+            BestFirstCandidate {
+                parent: root.id,
+                entry: child,
+                depth: 1,
+                sort: options.sort,
+                metric: effective,
+            },
+            options.limit,
+        );
     }
 
     let mut selected_count = 0usize;
     while selected_count < options.limit {
-        let Some(candidate) = heap.pop() else {
+        let Some(candidate) = frontier.pop_first() else {
             break;
         };
         let entry = candidate.entry;
@@ -531,25 +553,31 @@ pub fn build_tree<S: TreeDirectorySource>(
             .push((entry, display_path));
         selected_count += 1;
 
-        if entry_kind == EntryKind::Directory && depth < options.max_depth {
-            let remaining = options.limit - selected_count;
-            if remaining > 0 {
-                let page = source.children(
-                    entry_id,
-                    options.sort,
-                    effective,
-                    u32::try_from(remaining).unwrap_or(u32::MAX),
-                )?;
-                total_children.insert(entry_id, page.total);
-                for child in page.entries {
-                    heap.push(BestFirstCandidate {
+        let remaining = options.limit - selected_count;
+        while frontier.len() > remaining {
+            frontier.pop_last();
+        }
+
+        if entry_kind == EntryKind::Directory && depth < options.max_depth && remaining > 0 {
+            let page = source.children(
+                entry_id,
+                options.sort,
+                effective,
+                u32::try_from(remaining).unwrap_or(u32::MAX),
+            )?;
+            total_children.insert(entry_id, page.total);
+            for child in page.entries {
+                push_bounded_candidate(
+                    &mut frontier,
+                    BestFirstCandidate {
                         parent: entry_id,
                         entry: child,
                         depth: depth + 1,
                         sort: options.sort,
                         metric: effective,
-                    });
-                }
+                    },
+                    remaining,
+                );
             }
         }
     }
@@ -1593,5 +1621,72 @@ mod tests {
 
         drop(client);
         drop(api);
+    }
+
+    #[test]
+    fn bounded_frontier_preserves_exact_best_first_selection_on_wide_multi_level_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("wide");
+        std::fs::create_dir_all(&root).unwrap();
+        // 8 directories each with 8 files of varying sizes so an unbounded frontier
+        // would accumulate far more than `limit` entries.
+        for dir_idx in 0..8usize {
+            let dir = root.join(format!("dir_{dir_idx:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for file_idx in 0..8usize {
+                let size = ((dir_idx + 1) * 100 + (file_idx + 1) * 37) % 1000 + 50;
+                std::fs::write(dir.join(format!("f_{file_idx:02}.bin")), vec![b'x'; size]).unwrap();
+            }
+        }
+        let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+        let tree = build_snapshot_tree(
+            &snapshot,
+            TreeOptions {
+                max_depth: 3,
+                limit: 12,
+                sort: TreeSort::Size,
+                metric: ByteMetric::Apparent,
+            },
+        )
+        .unwrap();
+
+        let selected_entries: Vec<&Entry> = tree
+            .lines
+            .iter()
+            .skip(1)
+            .filter_map(|line| match &line.kind {
+                TreeLineKind::Entry { entry, .. } => Some(entry),
+                TreeLineKind::More { .. } => None,
+            })
+            .collect();
+        assert_eq!(selected_entries.len(), 12);
+        // All 8 directories have total size > any individual file, so all 8 dirs +
+        // the 4 largest files across all 8 directories must be selected.
+        let selected_dirs = selected_entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory)
+            .count();
+        assert_eq!(selected_dirs, 8);
+        let mut selected_file_sizes: Vec<u64> = selected_entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .map(|entry| match entry.subtree_bytes.apparent {
+                Bytes::Known(v) | Bytes::Partial(v) => v,
+                Bytes::Unknown => 0,
+            })
+            .collect();
+        selected_file_sizes.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut all_file_sizes: Vec<u64> = snapshot
+            .entries()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .map(|entry| match entry.subtree_bytes.apparent {
+                Bytes::Known(v) | Bytes::Partial(v) => v,
+                Bytes::Unknown => 0,
+            })
+            .collect();
+        all_file_sizes.sort_unstable_by(|a, b| b.cmp(a));
+        all_file_sizes.truncate(4);
+        assert_eq!(selected_file_sizes, all_file_sizes);
     }
 }

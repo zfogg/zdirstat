@@ -222,7 +222,7 @@ fn command() -> Command {
 }
 
 const SUBCOMMAND_NAMES: &[&str] = &[
-    "server", "config", "daemon", "service", "index", "cleanup", "tree",
+    "server", "config", "daemon", "service", "index", "cleanup", "tree", "help",
 ];
 
 const ROOT_ONLY_FLAGS: &[&str] = &[
@@ -312,13 +312,13 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
 }
 
 // Prevent `.subcommand_precedence_over_arg(true)` from intercepting a positional
-// path colliding with a subcommand name (e.g. a directory named `tree`) once a
-// root-only flag has already appeared before it, and attach `=` to root value
-// flags whose value happens to equal a subcommand name.
+// path colliding with a subcommand name (e.g. a directory named `tree` or `help`)
+// once a root-only flag or earlier positional has already appeared, and attach `=`
+// to root value flags whose value happens to equal a subcommand name.
 fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
     let mut saw_root_only_flag = false;
     let mut saw_positional = false;
-    let mut moved_positional: Option<OsString> = None;
+    let mut moved_positionals: Vec<OsString> = Vec::new();
     let mut index = 1;
     while let Some(arg) = args.get(index) {
         let bytes = arg.as_encoded_bytes();
@@ -352,35 +352,34 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
             index += 1;
             continue;
         }
-        if !saw_positional {
-            let is_subcommand_name = arg
-                .to_str()
-                .is_some_and(|name| SUBCOMMAND_NAMES.contains(&name));
-            if is_subcommand_name && !saw_root_only_flag {
-                // Real subcommand invocation: do not rewrite arguments after it.
-                return;
+        let is_subcommand_name = arg
+            .to_str()
+            .is_some_and(|name| SUBCOMMAND_NAMES.contains(&name));
+        if !saw_positional && !saw_root_only_flag && is_subcommand_name {
+            // Real subcommand invocation: do not rewrite arguments after it.
+            return;
+        }
+        let disambiguate = is_subcommand_name && (saw_root_only_flag || saw_positional);
+        saw_positional = true;
+        if disambiguate {
+            let trailing = &args[index + 1..];
+            let has_trailing_flags = !trailing.iter().any(|item| item == "--")
+                && trailing.iter().any(|item| {
+                    let item = item.as_encoded_bytes();
+                    item.starts_with(b"-") && item.len() > 1
+                });
+            if has_trailing_flags || !moved_positionals.is_empty() {
+                moved_positionals.push(args.remove(index));
+                continue;
             }
-            saw_positional = true;
-            if saw_root_only_flag && is_subcommand_name {
-                let trailing = &args[index + 1..];
-                let has_trailing_flags = !trailing.iter().any(|item| item == "--")
-                    && trailing.iter().any(|item| {
-                        let item = item.as_encoded_bytes();
-                        item.starts_with(b"-") && item.len() > 1
-                    });
-                if has_trailing_flags {
-                    moved_positional = Some(args.remove(index));
-                    continue;
-                }
-                args.insert(index, OsString::from("--"));
-                return;
-            }
+            args.insert(index, OsString::from("--"));
+            return;
         }
         index += 1;
     }
-    if let Some(positional) = moved_positional {
+    if !moved_positionals.is_empty() {
         args.push(OsString::from("--"));
-        args.push(positional);
+        args.extend(moved_positionals);
     }
 }
 
@@ -1156,6 +1155,33 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn render_clap_error(mut error: clap_builder::Error, appearance: Appearance) {
+    let stderr = io::stderr();
+    let error_palette = appearance.palette(&stderr);
+    // Escape user input before Clap adds styles and diagnostic newlines.
+    let escaped: Vec<_> = error
+        .context()
+        .filter_map(|(kind, value)| match value {
+            ContextValue::String(value) => {
+                Some((kind, ContextValue::String(escape_controls(value))))
+            }
+            ContextValue::Strings(values) => Some((
+                kind,
+                ContextValue::Strings(values.iter().map(|value| escape_controls(value)).collect()),
+            )),
+            _ => None,
+        })
+        .collect();
+    for (kind, value) in escaped {
+        error.insert(kind, value);
+    }
+    let _ = write!(
+        error_palette.stream(stderr.lock(), appearance.color),
+        "{}",
+        error.render().ansi()
+    );
+}
+
 fn main() -> ExitCode {
     let started = Instant::now();
     let mut args: Vec<_> = env::args_os().collect();
@@ -1181,35 +1207,12 @@ fn main() -> ExitCode {
             return launch(Mode::Cli, "help", started, || ExitCode::SUCCESS);
         }
         Err(_) => {
-            let mut error = command()
+            let error = command()
                 .styles(error_palette.clap_styles())
                 .try_get_matches_from(&args)
                 .expect_err("same command with different styles must return the same error");
             let error_kind = error.kind();
-            // Escape user input before Clap adds styles and diagnostic newlines.
-            let escaped: Vec<_> = error
-                .context()
-                .filter_map(|(kind, value)| match value {
-                    ContextValue::String(value) => {
-                        Some((kind, ContextValue::String(escape_controls(value))))
-                    }
-                    ContextValue::Strings(values) => Some((
-                        kind,
-                        ContextValue::Strings(
-                            values.iter().map(|value| escape_controls(value)).collect(),
-                        ),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            for (kind, value) in escaped {
-                error.insert(kind, value);
-            }
-            let _ = write!(
-                error_palette.stream(stderr.lock(), appearance.color),
-                "{}",
-                error.render().ansi()
-            );
+            render_clap_error(error, appearance);
             return launch(Mode::Cli, "argument_error", started, || {
                 process_log::record(&format!("argument error: {error_kind:?}"));
                 ExitCode::from(2)
@@ -1395,13 +1398,16 @@ fn dispatch(
         return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
     }
     if let Some(("tree", tree)) = matches.subcommand() {
-        let effective = match tree_cli::merge_root_options(matches, tree) {
-            Ok(effective) => effective,
-            Err(error) => {
-                diagnostic(appearance, StyleRole::Error, &error);
-                return ExitCode::from(2);
-            }
-        };
+        let stderr = io::stderr();
+        let error_palette = appearance.palette(&stderr);
+        let effective =
+            match tree_cli::merge_root_options(matches, tree, error_palette.clap_styles()) {
+                Ok(effective) => effective,
+                Err(error) => {
+                    render_clap_error(error, appearance);
+                    return ExitCode::from(2);
+                }
+            };
         return finish(tree_cli::run(&effective, appearance), appearance);
     }
     let options = matches;
@@ -2727,7 +2733,9 @@ mod automatic_index_tests {
         let parsed = command().try_get_matches_from(&pre_tree).unwrap();
         let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
         assert_eq!(sub_name, "tree");
-        let effective = tree_cli::merge_root_options(&parsed, sub).unwrap();
+        let effective =
+            tree_cli::merge_root_options(&parsed, sub, clap_builder::builder::Styles::plain())
+                .unwrap();
         assert_eq!(effective.get_one::<bool>("indexed"), Some(&false));
         assert_eq!(
             effective.get_one::<String>("glyphs").map(String::as_str),
@@ -2784,11 +2792,55 @@ mod automatic_index_tests {
         // An existing `--` terminator is preserved as-is.
         let already_terminated = normalize(&["zdirstat", "--tui", "--", "tree"]);
         assert_eq!(already_terminated, ["zdirstat", "--tui", "--", "tree"]);
+
+        // Second positional colliding with a subcommand name is disambiguated so Clap
+        // rejects the unexpected extra positional instead of invoking `tree .`.
+        for args in [
+            vec!["zdirstat", "dir1", "tree"],
+            vec!["zdirstat", "--tui", "dir1", "tree"],
+            vec!["zdirstat", "--output-file", "out.txt", "dir1", "tree"],
+            vec!["zdirstat", "dir1", "tree", "--output-file", "tree"],
+            vec!["zdirstat", "dir1", "help"],
+        ] {
+            let normalized = normalize(&args);
+            let err = command().try_get_matches_from(&normalized).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap_builder::error::ErrorKind::UnknownArgument,
+                "expected unexpected positional error for {args:?} -> {normalized:?}, got: {err}"
+            );
+        }
+
+        // Clap's built-in `help` subcommand is also disambiguated when used as a path
+        // or flag value, while plain `zdirstat help` still invokes help.
+        let tui_help = normalize(&["zdirstat", "--tui", "help"]);
+        assert_eq!(tui_help, ["zdirstat", "--tui", "--", "help"]);
+        let parsed = command().try_get_matches_from(&tui_help).unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert!(parsed.get_flag("tui"));
+        assert_eq!(
+            parsed.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("help"))
+        );
+
+        let output_help = normalize(&["zdirstat", "--output-file", "help"]);
+        assert_eq!(output_help, ["zdirstat", "--output-file=help"]);
+        let parsed = command().try_get_matches_from(&output_help).unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert_eq!(
+            parsed.get_one::<PathBuf>("output-file"),
+            Some(&PathBuf::from("help"))
+        );
+        assert_eq!(parsed.get_one::<PathBuf>("path"), None);
+
+        let plain_help = normalize(&["zdirstat", "help"]);
+        assert_eq!(plain_help, ["zdirstat", "help"]);
     }
 
     #[test]
     fn root_value_flags_and_subcommands_stay_in_sync_with_command() {
-        let cmd = command();
+        let mut cmd = command();
+        cmd.build();
         for subcommand in cmd.get_subcommands() {
             assert!(
                 SUBCOMMAND_NAMES.contains(&subcommand.get_name()),
@@ -2796,8 +2848,24 @@ mod automatic_index_tests {
                 subcommand.get_name()
             );
         }
+        for group in cmd.get_groups() {
+            assert_eq!(
+                group.get_id().as_str(),
+                "indexed-selection",
+                "unexpected root ArgGroup {:?}: update tree_cli::merge_root_options group skip list",
+                group.get_id()
+            );
+        }
         for arg in cmd.get_arguments() {
-            if arg.is_positional() {
+            if arg.is_positional()
+                || matches!(
+                    arg.get_action(),
+                    ArgAction::Help
+                        | ArgAction::HelpShort
+                        | ArgAction::HelpLong
+                        | ArgAction::Version
+                )
+            {
                 continue;
             }
             if let Some(long) = arg.get_long() {

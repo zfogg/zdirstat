@@ -15,7 +15,7 @@ pub use direct_map::{
 };
 mod direct_totals;
 mod direct_tree;
-pub use direct_tree::build_direct_mft_tree;
+pub use direct_tree::{build_direct_mft_tree, build_direct_mft_tree_streamed};
 mod file_editor;
 mod file_target;
 pub mod input;

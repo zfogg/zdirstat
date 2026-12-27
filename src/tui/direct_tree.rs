@@ -138,7 +138,7 @@ impl<S: MapDirectorySource> TreeDirectorySource for DirectTreeSource<'_, S> {
         if (self.cancel)() {
             return Err(TreeError::Api(api::Error::Cancelled));
         }
-        let directory = self.directories.get(&parent).cloned().ok_or_else(|| {
+        let directory = self.directories.remove(&parent).ok_or_else(|| {
             TreeError::Message(format!(
                 "direct MFT directory {parent:?} is missing from settled traversal state"
             ))
@@ -249,7 +249,7 @@ pub fn build_direct_mft_tree(
                 completed: 0,
                 total: None,
             });
-            build_direct_mft_tree_streamed(
+            build_direct_mft_tree_streamed_inner(
                 client, root, options, progress, &reporter, local, &runtime,
             )
         }
@@ -257,7 +257,42 @@ pub fn build_direct_mft_tree(
     }
 }
 
-fn build_direct_mft_tree_streamed(
+/// Build a bounded best-first tree directly via the streamed MFT path,
+/// skipping `api::direct::snapshot::load_existing` when the caller already
+/// knows the volume exceeds `api::Error::DirectSnapshotLimit`.
+///
+/// Must run outside an async Tokio runtime.
+pub fn build_direct_mft_tree_streamed(
+    client: &api::Client,
+    root: &Path,
+    options: TreeOptions,
+    progress: &dyn LoadingReporter,
+) -> Result<BoundedTree, FrameError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err("direct tree must run outside an async runtime".into());
+    }
+    if progress.is_cancelled() {
+        return Err(Box::new(api::Error::Cancelled));
+    }
+    let local = client.direct_stage_directory().is_some();
+    let reporter = MapProgress {
+        reporter: progress,
+        local,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    reporter.set_progress(LoadingProgress {
+        kind: LoadingKind::RemoteMftDirectory,
+        completed: 0,
+        total: None,
+    });
+    build_direct_mft_tree_streamed_inner(
+        client, root, options, progress, &reporter, local, &runtime,
+    )
+}
+
+fn build_direct_mft_tree_streamed_inner(
     client: &api::Client,
     requested: &Path,
     options: TreeOptions,
@@ -648,11 +683,6 @@ mod tests {
         let local_client = api::Client::in_process(api.clone())
             .with_direct_stage_directory(protected.path().to_owned());
         let remote_client = api::Client::in_process(api.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
         for sort in ALL_SORTS {
             for metric in [ByteMetric::Allocated, ByteMetric::Apparent] {
                 for (max_depth, limit) in [(3, 20), (2, 4), (1, 2), (0, 10), (3, 0)] {
@@ -668,34 +698,20 @@ mod tests {
                             .unwrap();
 
                     let tracker_local_stream = LoadingTracker::new(LoadingKind::LocalMftRoot);
-                    let reporter_local = MapProgress {
-                        reporter: &tracker_local_stream,
-                        local: true,
-                    };
                     let streamed_local = build_direct_mft_tree_streamed(
                         &local_client,
                         &root,
                         options,
                         &tracker_local_stream,
-                        &reporter_local,
-                        true,
-                        &runtime,
                     )
                     .unwrap();
 
                     let tracker_remote_stream = LoadingTracker::new(LoadingKind::RemoteMftRoot);
-                    let reporter_remote = MapProgress {
-                        reporter: &tracker_remote_stream,
-                        local: false,
-                    };
                     let streamed_remote = build_direct_mft_tree_streamed(
                         &remote_client,
                         &root,
                         options,
                         &tracker_remote_stream,
-                        &reporter_remote,
-                        false,
-                        &runtime,
                     )
                     .unwrap();
 
@@ -901,29 +917,14 @@ mod tests {
             Some(api::Error::Cancelled)
         ));
 
-        // 3. Mid-flight cancellation during streamed fallback preserves api::Error::Cancelled.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        // 3. Cancellation during streamed builder preserves api::Error::Cancelled.
         let stream_cancel = LoadingTracker::with_cancellation(
             LoadingKind::LocalMftRoot,
             Arc::new(AtomicBool::new(true)),
         );
-        let reporter = MapProgress {
-            reporter: &stream_cancel,
-            local: true,
-        };
-        let err = build_direct_mft_tree_streamed(
-            &client,
-            &root,
-            TreeOptions::default(),
-            &stream_cancel,
-            &reporter,
-            true,
-            &runtime,
-        )
-        .unwrap_err();
+        let err =
+            build_direct_mft_tree_streamed(&client, &root, TreeOptions::default(), &stream_cancel)
+                .unwrap_err();
         assert!(matches!(
             err.downcast_ref::<api::Error>(),
             Some(api::Error::Cancelled)
@@ -975,6 +976,9 @@ mod tests {
         let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
         let err =
             build_direct_mft_tree(&client, &root, TreeOptions::default(), &tracker).unwrap_err();
+        assert!(err.to_string().contains("outside an async runtime"));
+        let err = build_direct_mft_tree_streamed(&client, &root, TreeOptions::default(), &tracker)
+            .unwrap_err();
         assert!(err.to_string().contains("outside an async runtime"));
     }
 
