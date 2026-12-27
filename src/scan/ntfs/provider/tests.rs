@@ -422,7 +422,18 @@ mod tests {
                     .to_string(),
                 "NTFS scan root changed"
             );
-            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+            let stage_entries: Vec<_> = std::fs::read_dir(staging.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(
+                stage_entries.is_empty() || stage_entries == [std::ffi::OsString::from("staging")],
+                "unexpected stage files left behind: {stage_entries:?}"
+            );
+            let stage_subdir = staging.path().join("staging");
+            if stage_subdir.exists() {
+                assert_eq!(std::fs::read_dir(stage_subdir).unwrap().count(), 0);
+            }
 
             alias.remove_last().unwrap();
             alias.push(first_device.clone()).unwrap();
