@@ -370,7 +370,7 @@ impl Names {
         Ok(())
     }
 
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn merge_from(&mut self, mut other: Names) -> io::Result<()> {
         let unit_base = self.units.len();
         self.units
@@ -515,7 +515,7 @@ impl Records {
                 continue;
             }
             let old = &self.bases[index];
-            if position % 128 == 0 && progress(position as u64, total).is_break() {
+            if position.is_multiple_of(128) && progress(position as u64, total).is_break() {
                 return Err(cancelled());
             }
             let number = number as u64;
@@ -800,7 +800,7 @@ pub(super) fn collect(
     let cluster_size = mft.cluster_size();
     let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     for number in ranges.into_iter().flatten() {
-        if processed % 4096 == 0 && progress(processed, total).is_break() {
+        if processed.is_multiple_of(4096) && progress(processed, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
@@ -876,7 +876,7 @@ pub(super) fn collect(
         ));
     }
     for (index, reference) in extensions.into_iter().enumerate() {
-        if index % 4096 == 0 && progress(total, total).is_break() {
+        if index.is_multiple_of(4096) && progress(total, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
@@ -899,7 +899,7 @@ pub(super) fn collect(
 }
 
 /// Parallel whole-MFT collector using sharded per-worker record assembly.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn collect_parallel<F>(
     mft: &ntfs_mft::RawMft<'_>,
     serial: u64,
@@ -924,7 +924,7 @@ where
 
     let size = mft.file_record_size();
     let bytes = mft.byte_reader().map_err(io::Error::other)?.len();
-    if bytes % size as u64 != 0 || bytes / size as u64 > 1u64 << 48 {
+    if !bytes.is_multiple_of(size as u64) || bytes / size as u64 > 1u64 << 48 {
         return Err(io::Error::other("invalid MFT stream length"));
     }
     let total = bytes / size as u64;
@@ -1054,7 +1054,7 @@ where
         return Err(io::Error::other("missing MFT records"));
     }
     for (index, reference) in extensions.into_iter().enumerate() {
-        if index % 4096 == 0 && progress(total, total).is_break() {
+        if index.is_multiple_of(4096) && progress(total, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",

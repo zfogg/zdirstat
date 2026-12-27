@@ -5,7 +5,7 @@
 
 mod alloc;
 mod bulk;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod compact;
 #[cfg(windows)]
 mod extents;
@@ -104,6 +104,258 @@ pub struct MftGeometry {
     pub record_capacity: u64,
 }
 
+/// Fast, read-only check whether `path` resides on an NTFS filesystem.
+///
+/// Safe for both privileged and unprivileged callers; never prints errors and
+/// returns `false` if `path` does not exist or cannot be inspected.
+pub fn is_ntfs_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        is_ntfs_path_linux(path)
+    }
+    #[cfg(windows)]
+    {
+        is_ntfs_path_windows(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        is_ntfs_path_macos(path)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct LinuxMountMatch {
+    mount_point: PathBuf,
+    fstype: Vec<u8>,
+    major: u32,
+    minor: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn is_ntfs_path_linux(path: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    const NTFS_SB_MAGIC: u64 = 0x5346_544e;
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(metadata) = std::fs::metadata(&resolved) else {
+        return false;
+    };
+    if let Ok(c_path) = std::ffi::CString::new(resolved.as_os_str().as_bytes()) {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: c_path is NUL-terminated and stat points to valid writable storage.
+        if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } == 0 {
+            // SAFETY: libc::statfs succeeded and initialized stat.
+            let stat = unsafe { stat.assume_init() };
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "libc::statfs::f_type width and signedness vary by Linux target"
+            )]
+            if (stat.f_type as u64) == NTFS_SB_MAGIC {
+                return true;
+            }
+        }
+    }
+    let Ok(mountinfo) = std::fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    let dev = metadata.dev();
+    let target_dev = (libc::major(dev), libc::minor(dev));
+    let Some(matched) = find_linux_mount(&mountinfo, &resolved, target_dev) else {
+        return false;
+    };
+    match matched.fstype.as_slice() {
+        b"ntfs" | b"ntfs3" => true,
+        b"fuseblk" => {
+            let udev_path = format!("/run/udev/data/b{}:{}", matched.major, matched.minor);
+            if let Ok(data) = std::fs::read(&udev_path)
+                && let Some(is_ntfs) = udev_data_is_ntfs(&data)
+            {
+                return is_ntfs;
+            }
+            ntfs_mft::Volume::from_mount_point(&matched.mount_point).is_ok()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_mount(
+    mountinfo: &[u8],
+    target: &Path,
+    target_dev: (u32, u32),
+) -> Option<LinuxMountMatch> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut best: Option<LinuxMountMatch> = None;
+    for line in mountinfo.split(|&c| c == b'\n') {
+        let Some(split) = line.windows(3).position(|v| v == b" - ") else {
+            continue;
+        };
+        let left: Vec<_> = line[..split].split(|&c| c == b' ').collect();
+        let right: Vec<_> = line[split + 3..].split(|&c| c == b' ').collect();
+        if left.len() < 5 || right.len() < 2 {
+            continue;
+        }
+        let Ok((major, minor)) = parse_linux_mount_device(left[2]) else {
+            continue;
+        };
+        if (major, minor) != target_dev {
+            continue;
+        }
+        let Ok(unescaped) = unescape_linux_mount(left[4]) else {
+            continue;
+        };
+        let mount_point = PathBuf::from(std::ffi::OsString::from_vec(unescaped));
+        if !target.starts_with(&mount_point) {
+            continue;
+        }
+        let mount_len = mount_point.as_os_str().len();
+        if best
+            .as_ref()
+            .is_none_or(|current| mount_len >= current.mount_point.as_os_str().len())
+        {
+            best = Some(LinuxMountMatch {
+                mount_point,
+                fstype: right[0].to_vec(),
+                major,
+                minor,
+            });
+        }
+    }
+    best
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_mount_device(input: &[u8]) -> io::Result<(u32, u32)> {
+    let value = std::str::from_utf8(input).map_err(io::Error::other)?;
+    let (major, minor) = value
+        .split_once(':')
+        .ok_or_else(|| io::Error::other("invalid mount device identity"))?;
+    Ok((
+        major.parse().map_err(io::Error::other)?,
+        minor.parse().map_err(io::Error::other)?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_linux_mount(input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != b'\\' {
+            output.push(input[i]);
+            i += 1;
+            continue;
+        }
+        let digits = input
+            .get(i + 1..i + 4)
+            .ok_or_else(|| io::Error::other("invalid mount escape"))?;
+        if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+            return Err(io::Error::other("invalid mount escape"));
+        }
+        let value = u16::from(digits[0] - b'0') * 64
+            + u16::from(digits[1] - b'0') * 8
+            + u16::from(digits[2] - b'0');
+        output.push(u8::try_from(value).map_err(io::Error::other)?);
+        i += 4;
+    }
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+fn udev_data_is_ntfs(data: &[u8]) -> Option<bool> {
+    let mut saw_fs_type = false;
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(value) = line.strip_prefix(b"E:ID_FS_TYPE=") {
+            saw_fs_type = true;
+            if value.len() >= 4 && value[..4].eq_ignore_ascii_case(b"ntfs") {
+                return Some(true);
+            }
+        }
+    }
+    saw_fs_type.then_some(false)
+}
+
+#[cfg(windows)]
+fn is_ntfs_path_windows(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+    if std::fs::metadata(path).is_err() {
+        return false;
+    }
+    let input: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume_root = vec![0u16; 32768];
+    // SAFETY: input is NUL-terminated and volume_root is writable for its full length.
+    if unsafe {
+        GetVolumePathNameW(
+            input.as_ptr(),
+            volume_root.as_mut_ptr(),
+            volume_root.len() as u32,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let mut fs_name = [0u16; 64];
+    // SAFETY: volume_root is NUL-terminated and fs_name is writable for its full length.
+    if unsafe {
+        GetVolumeInformationW(
+            volume_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let end = fs_name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(fs_name.len());
+    String::from_utf16(&fs_name[..end]).is_ok_and(|name| name.eq_ignore_ascii_case("ntfs"))
+}
+
+#[cfg(target_os = "macos")]
+fn is_ntfs_path_macos(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if std::fs::metadata(&resolved).is_err() {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(resolved.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: c_path is NUL-terminated and stat points to valid writable storage.
+    if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: libc::statfs succeeded and initialized stat.
+    let stat = unsafe { stat.assume_init() };
+    let raw: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    std::str::from_utf8(&raw).is_ok_and(|name| name.to_ascii_lowercase().contains("ntfs"))
+}
+
 /// Inspect an NTFS mount without changing the volume.
 ///
 /// `mount_root` must be the volume's mount root, not a directory inside it.
@@ -189,7 +441,9 @@ pub(crate) fn inspect_records_visit(
 ) -> io::Result<()> {
     let mut inspector = MftInspector::new(mft)?;
     for (index, entry) in records.entries.iter().enumerate() {
-        if index % 256 == 0 && progress(index as u64, records.entries.len() as u64).is_break() {
+        if index.is_multiple_of(256)
+            && progress(index as u64, records.entries.len() as u64).is_break()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
@@ -278,7 +532,7 @@ pub(crate) fn with_test_batch_inspection<T>(
     run()
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn has_batch_inspection_hook() -> bool {
     #[cfg(all(test, windows))]
     {
@@ -292,7 +546,7 @@ pub(super) fn has_batch_inspection_hook() -> bool {
 
 /// Compute allocation evidence from the in-memory fixed-up base record when
 /// `MftStream::read_record` already holds the complete unnamed `$DATA` runlist.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn in_memory_evidence<R: std::io::Read + std::io::Seek>(
     stream: &ntfs_mft::MftStream<R>,
     entry: &RawMftEntry,
@@ -655,7 +909,7 @@ pub(super) fn verify_fresh_bulk_records(
         .resolve_extensions(true);
     let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
     for (index, (entry, original)) in entries.iter().zip(evidence).enumerate() {
-        if index % 128 == 0 && progress().is_break() {
+        if index.is_multiple_of(128) && progress().is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "filesystem scan cancelled",
@@ -1098,7 +1352,7 @@ pub fn read_records_cancellable(
     let mut unaccounted_count = 0u64;
     let mut unknown_bitmap_slots = 0;
     for number in 0..total {
-        if number % 8192 == 0 && progress(total, total).is_break() {
+        if number.is_multiple_of(8192) && progress(total, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
@@ -1258,5 +1512,73 @@ mod enriched_name_tests {
         assert!(!enriched_sets_match(true, [(1, "new")], |name| enriched.contains(&name)));
         assert!(!enriched_sets_match(false, [(1, "old")], |name| enriched.contains(&name)));
         assert!(!enriched_sets_match(true, [(3, "old")], |name| enriched.contains(&name)));
+    }
+}
+
+#[cfg(test)]
+mod ntfs_detection_tests {
+    use super::*;
+
+    #[test]
+    fn is_ntfs_path_returns_false_for_missing_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_ntfs_path(&temp.path().join("does-not-exist")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn is_ntfs_path_returns_false_for_non_ntfs_temp_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_ntfs_path(temp.path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_mountinfo_matches_longest_prefix_and_unescapes() {
+        let mountinfo = concat!(
+            "25 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n",
+            "88 25 259:3 / /mnt/win rw,relatime shared:40 - ext4 /dev/nvme0n1p3 rw\n",
+            "89 25 259:3 / /mnt/windows\\040drive rw,relatime shared:41 - fuseblk /dev/nvme0n1p3 rw\n",
+            "90 25 259:4 / /mnt/ntfs3 rw,relatime shared:42 - ntfs3 /dev/nvme0n1p4 rw\n",
+        )
+        .as_bytes();
+
+        let fuse_match = find_linux_mount(
+            mountinfo,
+            Path::new("/mnt/windows drive/Users/alice"),
+            (259, 3),
+        )
+        .unwrap();
+        assert_eq!(fuse_match.mount_point, Path::new("/mnt/windows drive"));
+        assert_eq!(fuse_match.fstype, b"fuseblk");
+        assert_eq!((fuse_match.major, fuse_match.minor), (259, 3));
+
+        // Component boundary check: /mnt/win must not match /mnt/windows.
+        assert_eq!(
+            find_linux_mount(mountinfo, Path::new("/mnt/windows/file"), (259, 3)),
+            None
+        );
+
+        let ntfs3_match =
+            find_linux_mount(mountinfo, Path::new("/mnt/ntfs3/sub"), (259, 4)).unwrap();
+        assert_eq!(ntfs3_match.mount_point, Path::new("/mnt/ntfs3"));
+        assert_eq!(ntfs3_match.fstype, b"ntfs3");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_udev_data_parses_id_fs_type() {
+        assert_eq!(
+            udev_data_is_ntfs(
+                b"S:disk/by-label/Windows\nE:ID_FS_TYPE=ntfs\nE:ID_FS_USAGE=filesystem\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(udev_data_is_ntfs(b"E:ID_FS_TYPE=ntfs3\r\n"), Some(true));
+        assert_eq!(udev_data_is_ntfs(b"E:ID_FS_TYPE=exfat\n"), Some(false));
+        assert_eq!(
+            udev_data_is_ntfs(b"S:disk/by-path/pci-0\nE:DEVTYPE=partition\n"),
+            None
+        );
     }
 }

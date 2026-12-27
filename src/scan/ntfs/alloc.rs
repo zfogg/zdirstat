@@ -28,7 +28,7 @@ fn physical_allocation(
     cluster_size: u64,
 ) -> Option<u64> {
     if raw.get(..4)? != b"FILE"
-        || raw.len() % 512 != 0
+        || !raw.len().is_multiple_of(512)
         || cluster_size == 0
         || !cluster_size.is_power_of_two()
     {
@@ -68,7 +68,7 @@ pub(super) fn physical_allocation_fixed(
     cluster_size: u64,
 ) -> Option<u64> {
     if record.get(..4)? != b"FILE"
-        || record.len() % 512 != 0
+        || !record.len().is_multiple_of(512)
         || cluster_size == 0
         || !cluster_size.is_power_of_two()
         || u16_at(record, 16)? != sequence
@@ -100,7 +100,7 @@ pub(super) fn physical_allocation_fixed(
             break;
         }
         let length = usize::try_from(u32_at(record, offset + 4)?).ok()?;
-        if length < 16 || length % 8 != 0 || offset.checked_add(length)? > used {
+        if length < 16 || !length.is_multiple_of(8) || offset.checked_add(length)? > used {
             return None;
         }
         let attribute = record.get(offset..offset + length)?;

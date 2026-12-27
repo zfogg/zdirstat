@@ -198,7 +198,7 @@ pub(super) fn collect(
     let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     let mut processed = 0u64;
     for number in ranges.into_iter().flatten() {
-        if processed % 4096 == 0 && progress(processed, total).is_break() {
+        if processed.is_multiple_of(4096) && progress(processed, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
@@ -279,7 +279,7 @@ pub(super) fn collect(
         }
     }
     for (index, (base, links_from_extension)) in extensions.into_iter().enumerate() {
-        if index % 4096 == 0 && progress(total, total).is_break() {
+        if index.is_multiple_of(4096) && progress(total, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",

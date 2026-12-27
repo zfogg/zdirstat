@@ -2,7 +2,7 @@
 
 #[cfg(any(windows, all(test, target_os = "linux")))]
 pub(in crate::scan::ntfs) mod discovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(in crate::scan::ntfs) mod full;
 #[cfg(any(windows, test))]
 pub(in crate::scan::ntfs) mod records;

@@ -15,7 +15,9 @@ mod staged;
 mod tests;
 
 pub(crate) use identity::PinnedScopedIndex;
-#[cfg(not(windows))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use identity::should_use_bulk_for_scoped;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use identity::verify_scoped_root;
 use identity::volume_for;
 #[cfg(windows)]
@@ -23,23 +25,22 @@ pub(crate) use identity::{DirectRootSelection, full_volume_record_capacity};
 #[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
 pub use identity::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
 #[cfg(windows)]
-use identity::{
-    should_use_bulk_for_scoped_windows, verify_windows_root_path, verify_windows_root_volume,
-};
+use identity::{verify_windows_root_path, verify_windows_root_volume};
 pub(in crate::scan::ntfs) use observation::*;
 use scoped::*;
 pub(in crate::scan) use staged::scan_staged;
 
 /// Convert compact bulk records into the ordinary scan and accounting model.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "scan context and event callback are independent"
 )]
 fn scan_bulk_compact(
     root: &Path,
-    retained_root: &std::fs::File,
+    #[cfg(windows)] retained_root: &std::fs::File,
     root_object: ObjectId,
+    root_reference: u64,
     root_observation: Observation,
     root_issues: Vec<io::Error>,
     volume: &Volume,
@@ -56,21 +57,36 @@ fn scan_bulk_compact(
             verifying: false,
         })
     };
+    let serial = mft.volume_serial();
+    #[cfg(windows)]
     let records = if workers > 1 && super::volume::has_no_seek_penalty(volume) {
         let source = volume.pinned_source().map_err(io::Error::other)?;
         super::compact::collect_parallel(
             mft,
-            root_object.volume,
+            serial,
             workers,
             &|| source.open().map_err(io::Error::other),
             &mut progress,
         )?
     } else {
-        super::compact::collect(volume, mft, root_object.volume, &mut progress)?
+        super::compact::collect(volume, mft, serial, &mut progress)?
     };
-    let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
+    #[cfg(not(windows))]
+    let records = if workers > 1
+        && let Ok(source) = volume.pinned_source()
+    {
+        super::compact::collect_parallel(
+            mft,
+            serial,
+            workers,
+            &|| source.open().map_err(io::Error::other),
+            &mut progress,
+        )?
+    } else {
+        super::compact::collect(volume, mft, serial, &mut progress)?
+    };
     let mut verification_total = 0u64;
-    let paths = records.paths_under_with(reference, root, |processed, total| {
+    let paths = records.paths_under_with(root_reference, root, |processed, total| {
         verification_total = total;
         on_event(ScanEvent::MftProgress {
             processed,
@@ -143,6 +159,7 @@ fn scan_bulk_compact(
         root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
+    #[cfg(windows)]
     verify_windows_root_path(retained_root, root, root_object)?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
@@ -268,21 +285,40 @@ fn scan_verified(
             .min(worker_limit.max(1)),
     )
     .unwrap();
-    // On Windows, volume roots and non-trivial subdirectories use the parallel
-    // whole-MFT path (`scan_bulk_compact`). Small flat leaf directories on large
-    // volumes stay on the scoped DirectoryIndex path to avoid reading the whole
-    // MFT for a handful of files.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let bulk_root_reference = if scoped {
+        Some(
+            mft.read_record(root_record)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("NTFS scan root is missing"))?
+                .file_reference
+                .get(),
+        )
+    } else {
+        None
+    };
+    // Volume roots and non-trivial subdirectories use the parallel whole-MFT
+    // path (`scan_bulk_compact`). Small flat leaf directories on large volumes
+    // stay on the scoped DirectoryIndex path to avoid reading the whole MFT for
+    // a handful of files.
     let use_bulk = {
         #[cfg(windows)]
         {
             !scoped
-                || should_use_bulk_for_scoped_windows(
+                || should_use_bulk_for_scoped(
                     &mft,
                     u64::try_from(root_object.file).map_err(io::Error::other)?,
                     root_object.volume,
                 )
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            match bulk_root_reference {
+                None => true,
+                Some(reference) => should_use_bulk_for_scoped(&mft, reference, mft.volume_serial()),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -312,28 +348,68 @@ fn scan_verified(
             if index.volume_serial() != root_object.volume {
                 return Err(io::Error::other("NTFS volume does not match scan root"));
             }
-        }
-        #[cfg(windows)]
-        let tree = scan_bulk_compact(
-            &root,
-            &retained_root,
-            root_object,
-            root_observation,
-            root_issues,
-            &volume,
-            &mft,
-            workers.get(),
-            previous,
-            started,
-            &mut on_event,
-        )?;
-        #[cfg(windows)]
-        {
+            let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
+            let tree = scan_bulk_compact(
+                &root,
+                &retained_root,
+                root_object,
+                reference,
+                root_observation,
+                root_issues,
+                mft_volume,
+                &mft,
+                workers.get(),
+                previous,
+                started,
+                &mut on_event,
+            )?;
             verify_windows_root_path(&retained_root, &root, root_object)?;
             return Ok(tree);
         }
-        #[cfg(not(windows))]
-        unreachable!("bulk MFT scanning is only selected on Windows");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let reference = match bulk_root_reference {
+                Some(reference) => {
+                    let reader = scoped_reader.take().expect("scoped volume reader");
+                    let mut index = super::index::DirectoryIndex::new(
+                        super::bulk::BufferedSeeker::new(16 * 1024, reader),
+                    )?;
+                    verify_scoped_root(
+                        &mut index,
+                        &root,
+                        volume
+                            .mount_point()
+                            .ok_or_else(|| io::Error::other("missing NTFS mount root"))?,
+                        reference,
+                        root_object,
+                        || on_event(ScanEvent::Discovering),
+                    )?;
+                    reference
+                }
+                None => mft
+                    .read_record(root_record)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| io::Error::other("NTFS scan root is missing"))?
+                    .file_reference
+                    .get(),
+            };
+            let tree = scan_bulk_compact(
+                &root,
+                root_object,
+                reference,
+                root_observation,
+                root_issues,
+                mft_volume,
+                &mft,
+                workers.get(),
+                previous,
+                started,
+                &mut on_event,
+            )?;
+            return Ok(tree);
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        unreachable!("bulk MFT scanning is only selected on Windows, Linux, and macOS");
     } else if scoped {
         if on_event(ScanEvent::Started(&root)).is_break() {
             return Err(io::Error::new(

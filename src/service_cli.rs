@@ -406,7 +406,7 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
             .daemon
             .ntfs_mft
             .ok_or("requested scan method is missing")?;
-        if existing.daemon.ntfs_mft.unwrap_or(cfg!(windows)) != requested {
+        if existing.daemon.ntfs_mft.unwrap_or(true) != requested {
             return Err("Existing service scan method differs from the explicitly requested method; update the configuration before reinstalling.".into());
         }
     }
@@ -479,7 +479,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         roots.push(root);
         document["daemon"]["roots"] = toml_edit::value(roots);
         if let Some(method) = options.get_one::<String>("scan-method") {
-            document["daemon"]["ntfs_mft"] = toml_edit::value(method == "mft");
+            document["daemon"]["ntfs_mft"] = toml_edit::value(method != "walk");
         }
         let port = options
             .get_one::<std::num::NonZeroU16>("port")

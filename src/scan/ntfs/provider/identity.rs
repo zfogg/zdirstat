@@ -1,5 +1,5 @@
 //! Volume binding, root identity verification, and pinned NTFS index handles.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::num::NonZeroUsize;
 use std::{io, ops::ControlFlow, path::Path};
 
@@ -505,10 +505,10 @@ impl PinnedScopedIndex {
     }
 }
 
-/// Windows readers are created on their owning thread from duplicates of the
-/// same open volume handle. Live NTFS continuity is a separate requirement.
-#[cfg(windows)]
-pub(super) fn should_use_bulk_for_scoped_windows(
+/// Decide whether a scoped subdirectory should use the parallel whole-MFT path
+/// instead of walking only the subdirectory's `$I30` index.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) fn should_use_bulk_for_scoped(
     mft: &ntfs_mft::RawMft<'_>,
     root_reference: u64,
     volume_serial: u64,

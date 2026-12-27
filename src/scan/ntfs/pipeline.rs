@@ -196,7 +196,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
             }
             let group = &ordered[first..end];
             processed += 1;
-            if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
+            if processed.is_multiple_of(256)
+                && publish(Event::Processed(ScanOutput::Progress)).is_break()
+            {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
             }
             let record = match record {

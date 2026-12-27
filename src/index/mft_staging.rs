@@ -172,6 +172,7 @@ impl MftStage {
         )
     }
 
+    #[allow(dead_code)]
     pub fn has_record(&self, number: i64) -> io::Result<bool> {
         Ok(queries::without_tracing(|| {
             MftHasRecord::builder()
