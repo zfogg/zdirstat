@@ -191,6 +191,16 @@ try {
         "$_" -match '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;'
     }).Count -eq 1
     if ($testExit -ne 0 -or !$passed -or !$summary) { throw 'Cloned-volume identity test did not pass exactly once.' }
+    $accountingOutput = & cargo test --locked --lib scan::ntfs::provider::tests::tests::live_ntfs_scan_accounting_and_changed_sparse_evidence -- --exact --ignored --nocapture 2>&1
+    $accountingExit = $LASTEXITCODE
+    $accountingOutput | ForEach-Object { Write-Host "$_" }
+    $accountingPassed = @($accountingOutput | Where-Object {
+        "$_" -like '*test scan::ntfs::provider::tests::tests::live_ntfs_scan_accounting_and_changed_sparse_evidence ... ok*'
+    }).Count -eq 1
+    $accountingSummary = @($accountingOutput | Where-Object {
+        "$_" -match '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;'
+    }).Count -eq 1
+    if ($accountingExit -ne 0 -or !$accountingPassed -or !$accountingSummary) { throw 'NTFS accounting and changed-sparse-record test did not pass exactly once.' }
 } catch {
     $fixtureError = $_
 } finally {

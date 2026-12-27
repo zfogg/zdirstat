@@ -325,6 +325,156 @@ mod tests {
             );
         }
 
+        // Diverge the clone without changing the root reference or NTFS
+        // serial. A later scan must not confuse these two generations simply
+        // because their on-disk identifiers originated from the same image.
+        let second_only = second_path.join("second-only.txt");
+        std::fs::write(&second_only, b"different volume contents").unwrap();
+        assert!(!first_path.join("second-only.txt").exists());
+        assert_eq!(
+            native::file_identity(&second_root).unwrap(),
+            Some(first_object)
+        );
+
+        let first_device = device_for_immediate_child(&first_root).unwrap();
+        let second_device = device_for_immediate_child(&second_root).unwrap();
+        assert_ne!(first_device, second_device);
+        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
+        let name = alias.name.clone();
+        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            alias.push(first_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
+            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            let selection = std::sync::Arc::new(DirectRootSelection::capture(&alias_path).unwrap());
+            let mut scoped = PinnedScopedIndex::open(&alias_path).unwrap();
+            scoped.bind_selection(selection.clone()).unwrap();
+            scoped.open_verified_volume().unwrap();
+            alias.remove_last().unwrap();
+            assert!(query_dos_device(&name).unwrap().is_none());
+            alias.push(second_device.clone()).unwrap();
+            assert_eq!(
+                query_dos_device(&name).unwrap(),
+                Some(second_device.clone())
+            );
+            let remapped = native::open_mft_root(&alias_path).unwrap();
+            assert_eq!(
+                native::file_identity(&remapped).unwrap(),
+                Some(first_object)
+            );
+            assert!(alias_path.join("second-only.txt").exists());
+            assert!(scoped.open_verified_volume().is_err());
+            let second_scope = PinnedScopedIndex::open(&alias_path).unwrap();
+            assert!(selection.verify_scope(&second_scope).is_err());
+            let mut early_observation = false;
+            let changed_before_start = scan_verified(
+                &alias_path,
+                None,
+                2,
+                |event| {
+                    early_observation |= matches!(event, ScanEvent::Observed(_));
+                    ControlFlow::Continue(())
+                },
+                Some(&selection),
+            );
+            assert_eq!(
+                changed_before_start
+                    .err()
+                    .expect("replacement was accepted")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+            assert!(!early_observation);
+            assert_eq!(
+                verify_windows_root_path(&first_root, &alias_path, first_object)
+                    .unwrap_err()
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+
+            // Remap only after traversal has reported completion. The later
+            // root check must still reject the generation and discard its
+            // disk-backed stage, even though observations were published.
+            alias.remove_last().unwrap();
+            alias.push(first_device.clone()).unwrap();
+            assert!(!alias_path.join("second-only.txt").exists());
+            let staging = tempfile::tempdir().unwrap();
+            let mut observed = false;
+            let mut switched = false;
+            let result = staged::scan_staged_verified(&alias_path, 2, staging.path(), |event| {
+                observed |= matches!(event, ScanEvent::Observed(_));
+                if matches!(event, ScanEvent::TraversalFinished) {
+                    alias.remove_last().unwrap();
+                    alias.push(second_device.clone()).unwrap();
+                    assert_eq!(
+                        query_dos_device(&name).unwrap(),
+                        Some(second_device.clone())
+                    );
+                    switched = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(observed && switched);
+            assert_eq!(
+                result
+                    .err()
+                    .expect("remapped generation was accepted")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+            alias.remove_last().unwrap();
+            alias.push(first_device.clone()).unwrap();
+            let mut foreground_switched = false;
+            let result = scan_with_selection(&alias_path, None, 2, |event| {
+                if matches!(event, ScanEvent::TraversalFinished) {
+                    alias.remove_last().unwrap();
+                    alias.push(second_device.clone()).unwrap();
+                    foreground_switched = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(foreground_switched);
+            assert_eq!(
+                result
+                    .err()
+                    .expect("foreground accepted a replaced root")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+        }));
+        let cleanup = alias.clear();
+        if let Err(panic) = result {
+            if let Err(error) = cleanup {
+                eprintln!("DOS drive alias cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires disposable NTFS fixture volume and elevated raw-volume access"]
+    fn live_ntfs_scan_accounting_and_changed_sparse_evidence() {
+        let first_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_A").unwrap());
+        assert_eq!(
+            first_path.file_name(),
+            Some(std::ffi::OsStr::new("fixture"))
+        );
+        assert!(
+            first_path
+                .parent()
+                .is_some_and(|parent| parent.parent().is_none())
+        );
+        let first_root = native::open_mft_root(&first_path).unwrap();
+        let first_object = native::observe_mft_root(&first_path, &first_root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        let first_volume = volume_for(&first_path).unwrap();
+
         // Exercise the real scan body behind the production safety gate on the
         // disposable volume. The fixture has two hard-linked file paths.
         let native = NativeSnapshotProvider
@@ -932,8 +1082,13 @@ mod tests {
             assert_ne!(stopped_at.get().unwrap() % 4096, 0, "collector {collector}");
         }
 
-        // Inject a mismatched record into the actual collectors before their
-        // verification read. Both hard-link paths share the affected record.
+        // Inject a mismatched sparse record into the actual collectors before
+        // their verification read. Live MFT scans return partial evidence
+        // instead of aborting: both hard-link aliases report unknown sizes,
+        // the scan records incomplete evidence, and missing entries are
+        // retained as stale rather than committed as deletions.
+        const INCOMPLETE_EVIDENCE_ISSUE: &str =
+            "NTFS MFT records changed or could not be inspected completely";
         let sparse_path = accounting.join("sparse.bin");
         let sparse_alias = accounting.join("sparse-alias.bin");
         let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
@@ -942,13 +1097,56 @@ mod tests {
             Some(sparse_object)
         );
         let reference = u64::try_from(sparse_object.file).unwrap();
-        for staged in [false, true] {
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = crate::index::Index::open(index_dir.path().join("index.sqlite")).unwrap();
+        let baseline = index
+            .prepare_scan_mode(&accounting, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[baseline]).unwrap().unwrap();
+        let retained_missing = accounting.join("previously-indexed-missing.txt");
+        let expected_rev = index.read().unwrap().root_revision(&accounting).unwrap();
+        index
+            .commit(&[crate::index::Update::changes(
+                accounting.clone(),
+                expected_rev,
+                vec![crate::index::Change::Put {
+                    observation: Observation {
+                        path: retained_missing.clone(),
+                        kind: EntryKind::File,
+                        object: None,
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(11),
+                            allocated: Bytes::Known(16),
+                        },
+                        observed_at: SystemTime::now(),
+                        modified_at: None,
+                        created_at: None,
+                    },
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        let previous_accounting = index
+            .read()
+            .unwrap()
+            .snapshot(&accounting)
+            .unwrap()
+            .unwrap();
+        assert!(
+            previous_accounting
+                .entries()
+                .any(|entry| entry.path == retained_missing)
+        );
+
+        // Foreground/in-memory MFT scan safety contract.
+        {
             let called = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_called = called.clone();
-            let staging = tempfile::tempdir().unwrap();
             let mut observed = Vec::new();
             let mut finished = false;
-            let result = ntfs::with_test_batch_inspection(
+            let tree = ntfs::with_test_batch_inspection(
                 move |entry| {
                     if entry.file_reference.get() == reference && !hook_called.replace(true) {
                         entry.real_size = entry.real_size.checked_add(1).unwrap();
@@ -956,164 +1154,163 @@ mod tests {
                     Ok(())
                 },
                 || {
-                    let mut event = |event: ScanEvent<'_>| {
+                    scan_verified(
+                        &accounting,
+                        Some(&previous_accounting),
+                        2,
+                        |event| {
+                            match event {
+                                ScanEvent::Observed(value) => observed.push(value.path.clone()),
+                                ScanEvent::TraversalFinished => finished = true,
+                                _ => {}
+                            }
+                            ControlFlow::Continue(())
+                        },
+                        None,
+                    )
+                },
+            )
+            .expect("changed sparse record should return incomplete scan evidence");
+            assert!(called.get(), "the mutation hook was not reached");
+            assert!(finished);
+            assert!(observed.contains(&sparse_path));
+            assert!(observed.contains(&sparse_alias));
+            assert!(!observed.contains(&retained_missing));
+            assert_eq!(tree.snapshot.root().coverage, Coverage::Partial);
+            assert!(
+                tree.snapshot
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.message == INCOMPLETE_EVIDENCE_ISSUE)
+            );
+            assert!(
+                tree.snapshot
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+            );
+            for path in [&sparse_path, &sparse_alias] {
+                let entry = tree
+                    .snapshot
+                    .entries()
+                    .find(|entry| entry.path == *path)
+                    .unwrap();
+                assert_eq!(entry.object, Some(sparse_object), "{path:?}");
+                assert_eq!(entry.observed_bytes.apparent, Bytes::Unknown, "{path:?}");
+                assert_eq!(entry.observed_bytes.allocated, Bytes::Unknown, "{path:?}");
+                assert_eq!(entry.modified_at, None, "{path:?}");
+                assert_eq!(entry.created_at, None, "{path:?}");
+            }
+            let retained = tree
+                .snapshot
+                .entries()
+                .find(|entry| entry.path == retained_missing)
+                .expect("missing entry must be retained rather than deleted");
+            assert!(retained.stale);
+            assert_eq!(retained.coverage, Coverage::Unobserved);
+        }
+
+        // Staged/index-commit MFT scan safety contract.
+        {
+            let called = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook_called = called.clone();
+            let staging = tempfile::tempdir().unwrap();
+            let mut observed = Vec::new();
+            let mut finished = false;
+            let staged_scan = ntfs::with_test_batch_inspection(
+                move |entry| {
+                    if entry.file_reference.get() == reference && !hook_called.replace(true) {
+                        entry.real_size = entry.real_size.checked_add(1).unwrap();
+                    }
+                    Ok(())
+                },
+                || {
+                    staged::scan_staged_verified(&accounting, 2, staging.path(), |event| {
                         match event {
                             ScanEvent::Observed(value) => observed.push(value.path.clone()),
                             ScanEvent::TraversalFinished => finished = true,
                             _ => {}
                         }
                         ControlFlow::Continue(())
-                    };
-                    if staged {
-                        staged::scan_staged_verified(&accounting, 2, staging.path(), &mut event)
-                            .map(|_| ())
-                    } else {
-                        scan_verified(&accounting, None, 2, &mut event, None).map(|_| ())
-                    }
+                    })
                 },
-            );
+            )
+            .expect("changed sparse record should return incomplete staged evidence");
             assert!(called.get(), "the mutation hook was not reached");
+            assert!(finished);
+            assert!(observed.contains(&sparse_path));
+            assert!(observed.contains(&sparse_alias));
+            assert!(!observed.contains(&retained_missing));
             assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("changed during verification")
+                staged_scan
+                    .issues
+                    .iter()
+                    .any(|issue| issue.message == INCOMPLETE_EVIDENCE_ISSUE)
             );
-            assert!(!finished);
-            assert!(!observed.contains(&sparse_path));
-            assert!(!observed.contains(&sparse_alias));
-            if staged {
-                assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+            assert!(
+                staged_scan
+                    .issues
+                    .iter()
+                    .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+            );
+            let mut sparse_seen = std::collections::BTreeMap::new();
+            staged_scan
+                .stage
+                .visit_nodes(|node| {
+                    if node.entry.kind == EntryKind::Directory {
+                        assert_eq!(node.entry.coverage, Coverage::Partial);
+                        assert!(node.retain_missing);
+                    }
+                    if node.entry.path == sparse_path || node.entry.path == sparse_alias {
+                        sparse_seen.insert(
+                            node.entry.path.clone(),
+                            (
+                                node.entry.object,
+                                node.entry.observed_bytes,
+                                node.entry.modified_at,
+                                node.entry.created_at,
+                            ),
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for path in [&sparse_path, &sparse_alias] {
+                let (object, bytes, modified_at, created_at) = sparse_seen.get(path).unwrap();
+                assert_eq!(*object, Some(sparse_object), "{path:?}");
+                assert_eq!(bytes.apparent, Bytes::Unknown, "{path:?}");
+                assert_eq!(bytes.allocated, Bytes::Unknown, "{path:?}");
+                assert_eq!(*modified_at, None, "{path:?}");
+                assert_eq!(*created_at, None, "{path:?}");
+            }
+            let update = index
+                .prepare_private_staged_root(&accounting, staged_scan, || false)
+                .unwrap();
+            index.commit(&[update]).unwrap().unwrap();
+            let read = index.read().unwrap();
+            let retained = read
+                .by_path(&accounting, &retained_missing)
+                .unwrap()
+                .expect("staged partial scan must not commit missing entry as deletion");
+            assert!(retained.entry.stale);
+            assert_eq!(retained.entry.coverage, Coverage::Unobserved);
+            for path in [&sparse_path, &sparse_alias] {
+                let committed = read
+                    .by_path(&accounting, path)
+                    .unwrap()
+                    .expect("sparse alias must be committed with unknown sizes");
+                assert_eq!(
+                    committed.entry.observed_bytes.apparent,
+                    Bytes::Unknown,
+                    "{path:?}"
+                );
+                assert_eq!(
+                    committed.entry.observed_bytes.allocated,
+                    Bytes::Unknown,
+                    "{path:?}"
+                );
             }
         }
-
-        // Diverge the clone without changing the root reference or NTFS
-        // serial. A later scan must not confuse these two generations simply
-        // because their on-disk identifiers originated from the same image.
-        let second_only = second_path.join("second-only.txt");
-        std::fs::write(&second_only, b"different volume contents").unwrap();
-        assert!(!first_path.join("second-only.txt").exists());
-        assert_eq!(
-            native::file_identity(&second_root).unwrap(),
-            Some(first_object)
-        );
-
-        let first_device = device_for_immediate_child(&first_root).unwrap();
-        let second_device = device_for_immediate_child(&second_root).unwrap();
-        assert_ne!(first_device, second_device);
-        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
-        let name = alias.name.clone();
-        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            alias.push(first_device.clone()).unwrap();
-            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
-            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
-            let selection = std::sync::Arc::new(DirectRootSelection::capture(&alias_path).unwrap());
-            let mut scoped = PinnedScopedIndex::open(&alias_path).unwrap();
-            scoped.bind_selection(selection.clone()).unwrap();
-            scoped.open_verified_volume().unwrap();
-            alias.remove_last().unwrap();
-            assert!(query_dos_device(&name).unwrap().is_none());
-            alias.push(second_device.clone()).unwrap();
-            assert_eq!(
-                query_dos_device(&name).unwrap(),
-                Some(second_device.clone())
-            );
-            let remapped = native::open_mft_root(&alias_path).unwrap();
-            assert_eq!(
-                native::file_identity(&remapped).unwrap(),
-                Some(first_object)
-            );
-            assert!(alias_path.join("second-only.txt").exists());
-            assert!(scoped.open_verified_volume().is_err());
-            let second_scope = PinnedScopedIndex::open(&alias_path).unwrap();
-            assert!(selection.verify_scope(&second_scope).is_err());
-            let mut early_observation = false;
-            let changed_before_start = scan_verified(
-                &alias_path,
-                None,
-                2,
-                |event| {
-                    early_observation |= matches!(event, ScanEvent::Observed(_));
-                    ControlFlow::Continue(())
-                },
-                Some(&selection),
-            );
-            assert_eq!(
-                changed_before_start
-                    .err()
-                    .expect("replacement was accepted")
-                    .to_string(),
-                "NTFS scan root changed"
-            );
-            assert!(!early_observation);
-            assert_eq!(
-                verify_windows_root_path(&first_root, &alias_path, first_object)
-                    .unwrap_err()
-                    .to_string(),
-                "NTFS scan root changed"
-            );
-
-            // Remap only after traversal has reported completion. The later
-            // root check must still reject the generation and discard its
-            // disk-backed stage, even though observations were published.
-            alias.remove_last().unwrap();
-            alias.push(first_device.clone()).unwrap();
-            assert!(!alias_path.join("second-only.txt").exists());
-            let staging = tempfile::tempdir().unwrap();
-            let mut observed = false;
-            let mut switched = false;
-            let result = staged::scan_staged_verified(&alias_path, 2, staging.path(), |event| {
-                observed |= matches!(event, ScanEvent::Observed(_));
-                if matches!(event, ScanEvent::TraversalFinished) {
-                    alias.remove_last().unwrap();
-                    alias.push(second_device.clone()).unwrap();
-                    assert_eq!(
-                        query_dos_device(&name).unwrap(),
-                        Some(second_device.clone())
-                    );
-                    switched = true;
-                }
-                ControlFlow::Continue(())
-            });
-            assert!(observed && switched);
-            assert_eq!(
-                result
-                    .err()
-                    .expect("remapped generation was accepted")
-                    .to_string(),
-                "NTFS scan root changed"
-            );
-            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
-
-            alias.remove_last().unwrap();
-            alias.push(first_device.clone()).unwrap();
-            let mut foreground_switched = false;
-            let result = scan_with_selection(&alias_path, None, 2, |event| {
-                if matches!(event, ScanEvent::TraversalFinished) {
-                    alias.remove_last().unwrap();
-                    alias.push(second_device.clone()).unwrap();
-                    foreground_switched = true;
-                }
-                ControlFlow::Continue(())
-            });
-            assert!(foreground_switched);
-            assert_eq!(
-                result
-                    .err()
-                    .expect("foreground accepted a replaced root")
-                    .to_string(),
-                "NTFS scan root changed"
-            );
-        }));
-        let cleanup = alias.clear();
-        if let Err(panic) = result {
-            if let Err(error) = cleanup {
-                eprintln!("DOS drive alias cleanup failed: {error}");
-            }
-            std::panic::resume_unwind(panic);
-        }
-        cleanup.unwrap();
 
         // Integration probe: a normal filesystem write may not be visible
         // immediately to a raw MFT reader, even after a flush. Treat lack of
@@ -1186,15 +1383,20 @@ mod tests {
             (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
         };
         eprintln!("filesystem control record changed: {control_changed:?}");
-        let error = verified_result
-            .expect_err("same-object verification did not expose the flushed file change");
-        assert!(error.to_string().contains("changed during verification"));
+        let verified_evidence = verified_result
+            .expect("same-object verification should return incomplete evidence, not abort");
         assert!(
-            reopened_result
-                .expect_err("reopened MFT did not expose the flushed file change")
-                .to_string()
-                .contains("changed during verification")
+            verified_evidence.changed_or_unreadable,
+            "same-object verification did not expose the flushed file change"
         );
+        assert_eq!(verified_evidence.physical_allocation, None);
+        let reopened_evidence = reopened_result
+            .expect("reopened MFT verification should return incomplete evidence, not abort");
+        assert!(
+            reopened_evidence.changed_or_unreadable,
+            "reopened MFT did not expose the flushed file change"
+        );
+        assert_eq!(reopened_evidence.physical_allocation, None);
 
         // Ordinary records do not currently receive this verification in the
         // batched collectors. Probe whether one newly opened volume object can

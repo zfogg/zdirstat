@@ -102,12 +102,14 @@ impl Base {
         if entry.has_unnamed_data {
             flags |= HAS_DATA;
         }
-        if evidence.metadata.is_some_and(|metadata| {
-            matches!(
-                metadata.file_names,
-                ntfs_mft::MftFieldState::Present { complete: true }
-            )
-        }) {
+        if !evidence.changed_or_unreadable
+            && evidence.metadata.is_some_and(|metadata| {
+                matches!(
+                    metadata.file_names,
+                    ntfs_mft::MftFieldState::Present { complete: true }
+                )
+            })
+        {
             flags |= NAMES_COMPLETE;
         }
         Self {
@@ -1324,6 +1326,68 @@ mod tests {
         assert_eq!(observed.bytes.apparent, Bytes::Unknown);
         assert_eq!(observed.bytes.allocated, Bytes::Unknown);
         assert!(!value.names_complete());
+    }
+
+    #[test]
+    fn changed_or_unreadable_evidence_marks_sizes_timestamps_and_names_incomplete() {
+        let mut raw = vec![0u8; 1024];
+        raw[..4].copy_from_slice(b"FILE");
+        raw[4..6].copy_from_slice(&48u16.to_le_bytes());
+        raw[6..8].copy_from_slice(&3u16.to_le_bytes());
+        raw[16..18].copy_from_slice(&1u16.to_le_bytes());
+        raw[20..22].copy_from_slice(&56u16.to_le_bytes());
+        raw[22..24].copy_from_slice(&1u16.to_le_bytes());
+        raw[24..28].copy_from_slice(&60u32.to_le_bytes());
+        raw[28..32].copy_from_slice(&1024u32.to_le_bytes());
+        raw[48..50].copy_from_slice(&0xaaaau16.to_le_bytes());
+        raw[510..512].copy_from_slice(&0xaaaau16.to_le_bytes());
+        raw[1022..1024].copy_from_slice(&0xaaaau16.to_le_bytes());
+        raw[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        let options = ntfs_mft::MftStreamOptions::new(1024).unwrap();
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(std::io::Cursor::new(raw), options).unwrap();
+        let record = stream.read_record(0).unwrap();
+        let mut entry = record.entry;
+        entry.is_sparse = true;
+        entry.has_unnamed_data = true;
+        entry.real_size = 4 * 1024 * 1024;
+        entry.allocated_size = 4096;
+        entry.si_created = ntfs_mft::Filetime::new(133_000_000_000_000_000);
+        entry.si_modified = ntfs_mft::Filetime::new(133_000_000_000_000_000);
+        let mut complete_metadata = record.metadata;
+        complete_metadata.standard_information =
+            ntfs_mft::MftFieldState::Present { complete: true };
+        complete_metadata.file_names = ntfs_mft::MftFieldState::Present { complete: true };
+        complete_metadata.unnamed_data = ntfs_mft::MftFieldState::Present { complete: true };
+        let clean = Base::from_record(
+            &entry,
+            &MftEvidence {
+                metadata: Some(complete_metadata),
+                changed_or_unreadable: false,
+                physical_allocation: Some(4096),
+            },
+        );
+        assert!(clean.names_complete());
+        let clean_observed = clean.observation(Path::new("sparse.bin"), 1);
+        assert_eq!(clean_observed.bytes.apparent, Bytes::Known(4 * 1024 * 1024));
+        assert_eq!(clean_observed.bytes.allocated, Bytes::Known(4096));
+        assert!(clean_observed.modified_at.is_some());
+        assert!(clean_observed.created_at.is_some());
+
+        let changed = Base::from_record(
+            &entry,
+            &MftEvidence {
+                metadata: Some(complete_metadata),
+                changed_or_unreadable: true,
+                physical_allocation: None,
+            },
+        );
+        assert!(!changed.names_complete());
+        let observed = changed.observation(Path::new("sparse.bin"), 1);
+        assert_eq!(observed.bytes.apparent, Bytes::Unknown);
+        assert_eq!(observed.bytes.allocated, Bytes::Unknown);
+        assert_eq!(observed.modified_at, None);
+        assert_eq!(observed.created_at, None);
     }
 
     #[cfg(windows)]
