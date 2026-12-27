@@ -6,9 +6,13 @@ use std::{
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use zdirstat::{
-    file_type::{EntryIcon, ProbePolicy, resolve_entry},
+    file_type::{
+        EntryIcon, IconColor, ProbePolicy, ResolvedNerdIcon, nerd_for_extension, resolve_entry,
+        resolve_nerd_icon,
+    },
     index::Revision,
     map::Glyphs,
+    palette::{ColorDepth, TerminalPalette, Theme},
     snapshot::{
         ByteAttribution, ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
         Snapshot, SnapshotTimes,
@@ -327,17 +331,28 @@ fn unix_non_utf8_names_and_symlinks_are_handled_safely() {
     assert!(!resolved_tar.probed);
 
     // Non-UTF-8 extension does not panic and falls through to magic-byte probing locally.
+    // Filesystems enforcing UTF-8 filenames (e.g. macOS APFS) reject invalid bytes with EILSEQ.
     let png_target = temp.path().join(OsStr::from_bytes(b"raw_image.\xffbin"));
-    fs::write(&png_target, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
-    let probed_non_utf8 =
-        resolve_entry(&png_target, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
-    assert!(probed_non_utf8.probed);
-    assert_eq!(probed_non_utf8.icon, EntryIcon::Image);
-    assert_eq!(probed_non_utf8.name, Some("Portable Network Graphics"));
+    let symlink_target = match fs::write(&png_target, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") {
+        Ok(()) => {
+            let probed_non_utf8 =
+                resolve_entry(&png_target, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+            assert!(probed_non_utf8.probed);
+            assert_eq!(probed_non_utf8.icon, EntryIcon::Image);
+            assert_eq!(probed_non_utf8.name, Some("Portable Network Graphics"));
+            png_target
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            let fallback = temp.path().join("raw_image_utf8_fallback");
+            fs::write(&fallback, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+            fallback
+        }
+        Err(error) => panic!("failed to create non-UTF-8 test file: {error}"),
+    };
 
     // Symlink pointing to a PNG must NEVER be followed or probed.
     let link_path = temp.path().join("symlink_to_png");
-    symlink(&png_target, &link_path).unwrap();
+    symlink(&symlink_target, &link_path).unwrap();
 
     let resolved_link = resolve_entry(
         &link_path,
@@ -725,5 +740,447 @@ fn tui_tree_and_remote_tree_widgets_render_utf8_icons_and_pure_ascii_parity() {
             Glyphs::Utf8 => assert_utf8_tree_icons(&lines, "RemoteTreeWidget(Utf8)"),
             Glyphs::Ascii => assert_ascii_tree_icons(&buf, &lines, "RemoteTreeWidget(Ascii)"),
         }
+    }
+}
+
+/// Build a valid stored-entry ZIP archive whose payload exceeds `payload_len` bytes,
+/// pushing the End of Central Directory record well past the 8 KiB prefix window.
+fn build_stored_zip(entry_name: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 256);
+    let local_offset = 0u32;
+    let size = payload.len() as u32;
+    let name_len = entry_name.len() as u16;
+
+    // Local file header
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+    out.extend_from_slice(&size.to_le_bytes()); // compressed size
+    out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(entry_name);
+    out.extend_from_slice(payload);
+
+    // Central directory header
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+    out.extend_from_slice(&local_offset.to_le_bytes());
+    out.extend_from_slice(entry_name);
+    let cd_size = (out.len() as u32) - cd_offset;
+
+    // End of central directory record
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+fn encode_syncsafe_u28(size: u32) -> [u8; 4] {
+    [
+        ((size >> 21) & 0x7f) as u8,
+        ((size >> 14) & 0x7f) as u8,
+        ((size >> 7) & 0x7f) as u8,
+        (size & 0x7f) as u8,
+    ]
+}
+
+#[test]
+fn deep_container_and_large_utf8_probing_work_past_8kib_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. > 8 KiB (and > 64 KiB!) extensionless ZIP archive proves EOCD seek works.
+    for (name, payload_len) in [("large_zip_16k", 16 * 1024), ("large_zip_96k", 96 * 1024)] {
+        let zip_path = temp.path().join(name);
+        let zip_bytes = build_stored_zip(b"payload.bin", &vec![0x5a; payload_len]);
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let probed = resolve_entry(&zip_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+        assert!(probed.probed, "{name}");
+        assert_eq!(probed.icon, EntryIcon::Archive, "{name}");
+        assert_eq!(probed.name, Some("ZIP"), "{name}");
+        assert_eq!(probed.extension, Some("zip"), "{name}");
+    }
+
+    // 2. > 8 KiB extensionless MP3 with a 16 KiB ID3v2 tag (e.g. embedded album art).
+    let id3_tag_size: u32 = 16 * 1024;
+    let mut mp3_bytes = Vec::with_capacity(10 + id3_tag_size as usize + 32);
+    mp3_bytes.extend_from_slice(b"ID3");
+    mp3_bytes.extend_from_slice(&[3, 0, 0]); // v2.3.0, no flags
+    mp3_bytes.extend_from_slice(&encode_syncsafe_u28(id3_tag_size));
+    mp3_bytes.resize(10 + id3_tag_size as usize, 0u8);
+    mp3_bytes.extend_from_slice(b"\xff\xfb\x90\x00");
+    mp3_bytes.resize(10 + id3_tag_size as usize + 32, 0u8);
+    let mp3_path = temp.path().join("extensionless_id3_mp3");
+    fs::write(&mp3_path, &mp3_bytes).unwrap();
+    let probed_mp3 = resolve_entry(&mp3_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_mp3.probed);
+    assert_eq!(probed_mp3.icon, EntryIcon::Audio);
+    assert_eq!(probed_mp3.extension, Some("mp3"));
+
+    // 2b. Standalone ID3v2 tag with non-MP3 payload still maps to EntryIcon::Audio.
+    let mut id3_only = Vec::with_capacity(10 + id3_tag_size as usize + 16);
+    id3_only.extend_from_slice(b"ID3");
+    id3_only.extend_from_slice(&[3, 0, 0]);
+    id3_only.extend_from_slice(&encode_syncsafe_u28(id3_tag_size));
+    id3_only.resize(10 + id3_tag_size as usize, 0u8);
+    id3_only.extend_from_slice(&[0x01; 16]);
+    let id3_path = temp.path().join("extensionless_id3_only");
+    fs::write(&id3_path, &id3_only).unwrap();
+    let probed_id3 = resolve_entry(&id3_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_id3.probed);
+    assert_eq!(probed_id3.icon, EntryIcon::Audio);
+
+    // 3. > 8 KiB and > 64 KiB single-line multi-byte UTF-8 text straddling 8192 and 65536.
+    for (name, target_boundary) in [
+        ("utf8_straddle_8k", 8192usize),
+        ("utf8_straddle_64k", 65_536usize),
+    ] {
+        // Place a 3-byte CJK char ('中') so its bytes span across `target_boundary`.
+        let mut text = vec![b'a'; target_boundary - 1];
+        text.extend_from_slice("中".as_bytes());
+        text.extend_from_slice("🦀 trailing UTF-8 prose\n".as_bytes());
+        let utf8_path = temp.path().join(name);
+        fs::write(&utf8_path, &text).unwrap();
+
+        let probed_text =
+            resolve_entry(&utf8_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+        assert!(probed_text.probed, "{name}");
+        assert_eq!(probed_text.icon, EntryIcon::Text, "{name}");
+        assert_eq!(probed_text.name, Some("Plain Text"), "{name}");
+    }
+
+    // 4. Huge (> 128 KiB) extensionless PDF hits read budget and falls back cleanly to PDF,
+    //    while a huge binary blob stays ArbitraryBinaryData (never falsely PlainText).
+    let mut big_pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    big_pdf.resize(200 * 1024, b' ');
+    let pdf_path = temp.path().join("large_extensionless_pdf");
+    fs::write(&pdf_path, &big_pdf).unwrap();
+    let probed_pdf = resolve_entry(&pdf_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_pdf.probed);
+    assert_eq!(probed_pdf.icon, EntryIcon::Document);
+    assert_eq!(probed_pdf.name, Some("Portable Document Format"));
+
+    let big_bin = vec![0x00u8; 200 * 1024];
+    let bin_path = temp.path().join("large_extensionless_bin");
+    fs::write(&bin_path, &big_bin).unwrap();
+    let probed_bin = resolve_entry(&bin_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_bin.probed);
+    assert_eq!(probed_bin.icon, EntryIcon::File);
+    assert_eq!(probed_bin.name, Some("Arbitrary Binary Data"));
+}
+
+#[test]
+fn colliding_mime_extensions_do_not_fabricate_wrong_format_names() {
+    // `.spx` (audio/ogg) and `.vcs` (text/calendar) share MIME types with multiple
+    // file-format variants; neither may report an unrelated format name or extension.
+    let spx = resolve_entry(
+        Path::new("speech.spx"),
+        EntryKind::File,
+        ProbePolicy::NameOnly,
+    );
+    assert_eq!(spx.icon, EntryIcon::Audio);
+    assert_eq!(spx.mime, Some("audio/ogg"));
+    assert_ne!(spx.name, Some("Ogg FLAC"));
+    assert_ne!(spx.extension, Some("oga"));
+    if let Some(ext) = spx.extension {
+        assert_eq!(ext, "spx");
+    }
+
+    let vcs = resolve_entry(
+        Path::new("meeting.vcs"),
+        EntryKind::File,
+        ProbePolicy::NameOnly,
+    );
+    assert_eq!(vcs.icon, EntryIcon::Text);
+    assert_eq!(vcs.mime, Some("text/plain"));
+    assert_ne!(vcs.name, Some("iCalendar"));
+    assert_ne!(vcs.extension, Some("ics"));
+    assert_eq!(vcs.name, Some("Plain Text"));
+
+    let ifb = resolve_entry(
+        Path::new("freebusy.ifb"),
+        EntryKind::File,
+        ProbePolicy::NameOnly,
+    );
+    assert_eq!(ifb.icon, EntryIcon::Text);
+    assert_eq!(ifb.mime, Some("text/calendar"));
+    assert_eq!(ifb.name, None);
+    assert_eq!(ifb.extension, None);
+
+    // `.mp4v` (`video/mp4`) and `.mp4a` (`audio/mp4`) collide with multiple formats
+    // and have no exact extension match, so name/extension remain `None`.
+    let mp4v = resolve_entry(
+        Path::new("clip.mp4v"),
+        EntryKind::File,
+        ProbePolicy::NameOnly,
+    );
+    assert_eq!(mp4v.icon, EntryIcon::Video);
+    assert_eq!(mp4v.mime, Some("video/mp4"));
+    assert_eq!(mp4v.name, None);
+    assert_eq!(mp4v.extension, None);
+
+    let mp4a = resolve_entry(
+        Path::new("track.mp4a"),
+        EntryKind::File,
+        ProbePolicy::NameOnly,
+    );
+    assert_eq!(mp4a.icon, EntryIcon::Audio);
+    assert_eq!(mp4a.mime, Some("audio/mp4"));
+    assert_eq!(mp4a.name, None);
+    assert_eq!(mp4a.extension, None);
+}
+
+#[test]
+fn eza_nerd_icons_resolve_directories_filenames_extensions_and_probed_files() {
+    let dir_resolved = resolve_entry(
+        Path::new("dir"),
+        EntryKind::Directory,
+        ProbePolicy::NameOnly,
+    );
+
+    // Special directories (case-insensitive) and open/closed fallback.
+    let special_dirs = [
+        (".git", "\u{e5fb}", IconColor::Orange),
+        (".github", "\u{e5fd}", IconColor::Purple),
+        ("src", "\u{f08de}", IconColor::Cyan),
+        ("tests", "\u{f0668}", IconColor::Green),
+        ("docs", "\u{f0c82}", IconColor::Blue),
+        ("node_modules", "\u{e5fa}", IconColor::Red),
+        ("target", "\u{f19fc}", IconColor::Orange),
+        (".config", "\u{e5fc}", IconColor::Yellow),
+        (".vscode", "\u{f0a1e}", IconColor::Blue),
+        (".cargo", "\u{e68b}", IconColor::Orange),
+        (".agents", "\u{f06a9}", IconColor::Purple),
+    ];
+    for (dir, glyph, color) in special_dirs {
+        let icon = resolve_nerd_icon(Path::new(dir), EntryKind::Directory, false, &dir_resolved);
+        assert_eq!(icon, ResolvedNerdIcon { glyph, color }, "dir {dir}");
+    }
+    assert_eq!(
+        resolve_nerd_icon(
+            Path::new("other"),
+            EntryKind::Directory,
+            false,
+            &dir_resolved
+        ),
+        ResolvedNerdIcon {
+            glyph: "\u{e5ff}",
+            color: IconColor::Blue,
+        }
+    );
+    assert_eq!(
+        resolve_nerd_icon(
+            Path::new("other"),
+            EntryKind::Directory,
+            true,
+            &dir_resolved
+        ),
+        ResolvedNerdIcon {
+            glyph: "\u{f115}",
+            color: IconColor::Blue,
+        }
+    );
+
+    // Symlink & special kinds.
+    let sym_resolved = resolve_entry(Path::new("lnk"), EntryKind::Symlink, ProbePolicy::NameOnly);
+    assert_eq!(
+        resolve_nerd_icon(Path::new("lnk"), EntryKind::Symlink, false, &sym_resolved),
+        ResolvedNerdIcon {
+            glyph: "\u{f0c1}",
+            color: IconColor::Cyan,
+        }
+    );
+    let other_resolved = resolve_entry(Path::new("sock"), EntryKind::Other, ProbePolicy::NameOnly);
+    assert_eq!(
+        resolve_nerd_icon(Path::new("sock"), EntryKind::Other, false, &other_resolved),
+        ResolvedNerdIcon {
+            glyph: "\u{f1e6}",
+            color: IconColor::Yellow,
+        }
+    );
+
+    // Exact filenames & dotfiles.
+    let filenames = [
+        ("Cargo.toml", "\u{e68b}", IconColor::Orange),
+        ("Dockerfile", "\u{e650}", IconColor::Blue),
+        ("docker-compose.yml", "\u{e650}", IconColor::Blue),
+        ("Makefile", "\u{e673}", IconColor::Yellow),
+        ("README.md", "\u{f00ba}", IconColor::Cyan),
+        ("LICENSE", "\u{f02d}", IconColor::Yellow),
+        (".gitignore", "\u{f02a2}", IconColor::Orange),
+        (".env.local", "\u{f462}", IconColor::Yellow),
+        ("AGENTS.md", "\u{f06a9}", IconColor::Purple),
+        ("CLAUDE.md", "\u{f06a9}", IconColor::Purple),
+        ("dprint.json", "\u{e60b}", IconColor::Cyan),
+    ];
+    for (name, glyph, color) in filenames {
+        let resolved = resolve_entry(Path::new(name), EntryKind::File, ProbePolicy::NameOnly);
+        let icon = resolve_nerd_icon(Path::new(name), EntryKind::File, false, &resolved);
+        assert_eq!(icon, ResolvedNerdIcon { glyph, color }, "filename {name}");
+    }
+
+    // Extensions and compound suffixes (via both resolve_nerd_icon and nerd_for_extension).
+    let extensions = [
+        ("main.rs", "rs", "\u{e68b}", IconColor::Orange),
+        ("script.py", "py", "\u{e606}", IconColor::Yellow),
+        ("app.ts", "ts", "\u{e628}", IconColor::Blue),
+        ("types.d.ts", "d.ts", "\u{e628}", IconColor::Blue),
+        ("server.go", "go", "\u{e65e}", IconColor::Cyan),
+        ("settings.toml", "toml", "\u{e6b2}", IconColor::Orange),
+        ("schema.sql", "sql", "\u{f1c0}", IconColor::Yellow),
+        ("bundle.tar.gz", "tar.gz", "\u{f410}", IconColor::Red),
+    ];
+    for (filename, ext, glyph, color) in extensions {
+        let expected = ResolvedNerdIcon { glyph, color };
+        let resolved = resolve_entry(Path::new(filename), EntryKind::File, ProbePolicy::NameOnly);
+        assert_eq!(
+            resolve_nerd_icon(Path::new(filename), EntryKind::File, false, &resolved),
+            expected,
+            "resolve_nerd_icon({filename})"
+        );
+        assert_eq!(
+            nerd_for_extension(ext),
+            Some(expected),
+            "nerd_for_extension({ext})"
+        );
+    }
+
+    // Magic-probed extensionless PNG & ZIP pick up their exact Nerd Font icons via `resolved.extension`.
+    let temp = tempfile::tempdir().unwrap();
+    let png_path = temp.path().join("magic_png_no_ext");
+    fs::write(
+        &png_path,
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00",
+    )
+    .unwrap();
+    let probed_png = resolve_entry(&png_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_png.probed);
+    assert_eq!(
+        resolve_nerd_icon(&png_path, EntryKind::File, false, &probed_png),
+        ResolvedNerdIcon {
+            glyph: "\u{f1c5}",
+            color: IconColor::Magenta,
+        }
+    );
+
+    let zip_path = temp.path().join("magic_zip_no_ext");
+    fs::write(&zip_path, build_stored_zip(b"a.txt", &vec![b'z'; 10_000])).unwrap();
+    let probed_zip = resolve_entry(&zip_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert!(probed_zip.probed);
+    assert_eq!(
+        resolve_nerd_icon(&zip_path, EntryKind::File, false, &probed_zip),
+        ResolvedNerdIcon {
+            glyph: "\u{f410}",
+            color: IconColor::Red,
+        }
+    );
+}
+
+#[test]
+fn terminal_palette_icon_styles_are_foreground_only_and_theme_aware() {
+    let colored = [
+        IconColor::Blue,
+        IconColor::Cyan,
+        IconColor::Green,
+        IconColor::Yellow,
+        IconColor::Orange,
+        IconColor::Red,
+        IconColor::Magenta,
+        IconColor::Purple,
+        IconColor::Gray,
+    ];
+
+    for theme in [Theme::Dark, Theme::Light] {
+        // Monochrome always returns empty/default styles with zero SGR escapes.
+        let mono = TerminalPalette {
+            theme,
+            depth: ColorDepth::Monochrome,
+        };
+        for color in colored.into_iter().chain([IconColor::Default]) {
+            let ansi = mono.icon_anstyle(color);
+            assert_eq!(ansi, anstyle::Style::new());
+            assert_eq!(format!("{ansi}"), "");
+            assert_eq!(mono.icon_ratatui(color), Style::new());
+        }
+
+        // Colored depths emit foreground-only styles (zero background SGR, no bold/underline).
+        for depth in [
+            ColorDepth::TrueColor,
+            ColorDepth::Ansi256,
+            ColorDepth::Ansi16,
+        ] {
+            let palette = TerminalPalette { theme, depth };
+            assert_eq!(
+                palette.icon_anstyle(IconColor::Default),
+                anstyle::Style::new()
+            );
+            assert_eq!(palette.icon_ratatui(IconColor::Default), Style::new());
+
+            for color in colored {
+                let ansi = palette.icon_anstyle(color);
+                assert!(
+                    ansi.get_fg_color().is_some(),
+                    "{theme:?} {depth:?} {color:?}"
+                );
+                assert_eq!(ansi.get_bg_color(), None, "{theme:?} {depth:?} {color:?}");
+                assert_eq!(
+                    ansi.get_effects(),
+                    anstyle::Effects::new(),
+                    "{theme:?} {depth:?} {color:?}"
+                );
+                let rendered = format!("{ansi}");
+                assert!(!rendered.is_empty());
+                assert!(
+                    !rendered.contains(";48;") && !rendered.contains("[48;"),
+                    "icon style must not emit background SGR: {rendered:?}"
+                );
+
+                let tui = palette.icon_ratatui(color);
+                assert!(tui.fg.is_some(), "{theme:?} {depth:?} {color:?}");
+                assert_eq!(tui.bg, None, "{theme:?} {depth:?} {color:?}");
+            }
+        }
+    }
+
+    // Dark and Light themes pick distinct TrueColor inks for every non-default IconColor.
+    let dark = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    let light = TerminalPalette {
+        theme: Theme::Light,
+        depth: ColorDepth::TrueColor,
+    };
+    for color in colored {
+        assert_ne!(
+            dark.icon_anstyle(color),
+            light.icon_anstyle(color),
+            "{color:?} should differ between Dark and Light themes"
+        );
     }
 }

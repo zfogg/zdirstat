@@ -7,6 +7,7 @@ use std::{
 
 mod groups;
 mod icons;
+mod nerd_icons;
 pub(crate) use groups::capture_proven_type_scope;
 pub(crate) mod metrics;
 pub use groups::{
@@ -16,6 +17,9 @@ pub use groups::{
     ResolvedIndexedRankedReview, ResolvedRankedReview, TypeScope, TypeSort,
 };
 pub use icons::{EntryIcon, ProbePolicy, ResolvedFileType, resolve_entry};
+pub use nerd_icons::{
+    IconColor, IconStyle, ResolvedNerdIcon, nerd_for_extension, resolve_nerd_icon,
+};
 
 /// Native, lossless identity of a filename extension cohort.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

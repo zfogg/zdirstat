@@ -2,7 +2,7 @@
 
 use std::{
     fs::OpenOptions,
-    io::{ErrorKind, Read as _},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -10,8 +10,15 @@ use file_format::{FileFormat, Kind};
 
 use crate::snapshot::EntryKind;
 
-/// Maximum number of leading bytes read when probing a local unknown file.
+/// Maximum number of leading bytes read during prefix fallback probing.
 const PROBE_PREFIX_BYTES: usize = 8192;
+
+/// Cumulative byte read budget for bounded `FileFormat::from_reader` probing.
+///
+/// Covers `file-format`'s initial signature scan (~36 KiB) plus deep container
+/// tail reads such as ZIP EOCD scanning (~64 KiB) and central-directory headers,
+/// while bounding huge-file scans (such as `from_pdf_reader`'s 32 MiB scan).
+const PROBE_READ_BUDGET_BYTES: usize = 128 * 1024;
 
 /// Maximum extension byte length lowercased on the stack without heap allocation.
 const STACK_EXT_LEN: usize = 32;
@@ -114,28 +121,28 @@ impl EntryIcon {
         }
     }
 
-    /// Nerd Font Private Use Area glyph for opt-in Nerd Font rendering.
+    /// Nerd Font v3 Private Use Area glyph for Nerd Font fallback rendering.
     pub const fn nerd(self) -> &'static str {
         match self {
-            Self::Directory => "\u{f07b}",
-            Self::DirectoryOpen => "\u{f07c}",
+            Self::Directory => "\u{e5ff}",
+            Self::DirectoryOpen => "\u{f115}",
             Self::Symlink => "\u{f0c1}",
             Self::Special => "\u{f1e6}",
             Self::File => "\u{f15b}",
             Self::Code => "\u{f121}",
             Self::Config => "\u{f013}",
-            Self::Text => "\u{f0f6}",
+            Self::Text => "\u{f15c}",
             Self::Document => "\u{f1c1}",
             Self::Spreadsheet => "\u{f1c3}",
-            Self::Archive => "\u{f1c6}",
-            Self::Image => "\u{f03e}",
+            Self::Archive => "\u{f410}",
+            Self::Image => "\u{f1c5}",
             Self::Audio => "\u{f001}",
             Self::Video => "\u{f03d}",
-            Self::Executable => "\u{f0e7}",
+            Self::Executable => "\u{eae8}",
             Self::Database => "\u{f1c0}",
             Self::Font => "\u{f031}",
-            Self::Key => "\u{f084}",
-            Self::Disk => "\u{f0a0}",
+            Self::Key => "\u{eb11}",
+            Self::Disk => "\u{e271}",
         }
     }
 
@@ -639,12 +646,16 @@ pub fn resolve_entry(path: &Path, kind: EntryKind, policy: ProbePolicy) -> Resol
 
             if let Some(mime) = mime_guess2::from_ext(ext_lower).first_raw() {
                 let icon = icon_for_mime(mime);
-                let ff = FileFormat::from_media_type(mime).first();
+                let formats = FileFormat::from_media_type(mime);
+                let ff = formats
+                    .iter()
+                    .find(|f| f.extension().eq_ignore_ascii_case(ext_lower))
+                    .or_else(|| (formats.len() == 1).then(|| &formats[0]));
                 let resolved = ResolvedFileType {
                     icon,
-                    name: ff.map(|f| f.name()),
+                    name: ff.map(FileFormat::name),
                     mime: Some(mime),
-                    extension: ff.map(|f| f.extension()).filter(|ext| !ext.is_empty()),
+                    extension: ff.map(FileFormat::extension).filter(|ext| !ext.is_empty()),
                     probed: false,
                 };
                 if icon != EntryIcon::File {
@@ -2098,6 +2109,99 @@ fn icon_for_mime(mime: &str) -> EntryIcon {
     }
 }
 
+/// `Read + Seek` wrapper capping cumulative bytes read while preserving
+/// random-access seeking for container readers (e.g. ZIP EOCD and ID3v2 tags).
+struct BoundedFileReader<R> {
+    inner: R,
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl<R> BoundedFileReader<R> {
+    fn new(inner: R, budget: usize) -> Self {
+        Self {
+            inner,
+            remaining: budget,
+            exhausted: false,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedFileReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "probe read budget exceeded",
+            ));
+        }
+        let limit = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for BoundedFileReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Trim a partial trailing UTF-8 codepoint (1..=3 bytes) split at a prefix cut
+/// so valid UTF-8 text does not regress to `ArbitraryBinaryData`.
+fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    let mut continuations = 0usize;
+    let mut i = bytes.len();
+    while i > 0 && continuations < 3 && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+        continuations += 1;
+    }
+    if i == 0 {
+        return bytes;
+    }
+    let lead_idx = i - 1;
+    let expected_len = match bytes[lead_idx] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return bytes,
+    };
+    let actual_len = bytes.len() - lead_idx;
+    if actual_len < expected_len {
+        &bytes[..lead_idx]
+    } else {
+        bytes
+    }
+}
+
+fn probe_prefix_bytes(file: &mut std::fs::File) -> Option<FileFormat> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = [0u8; PROBE_PREFIX_BYTES];
+    let mut read = 0;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let prefix = if read == PROBE_PREFIX_BYTES {
+        trim_incomplete_utf8_suffix(&buf[..read])
+    } else {
+        &buf[..read]
+    };
+    Some(FileFormat::from_bytes(prefix))
+}
+
 fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
     #[cfg(windows)]
     {
@@ -2138,18 +2242,17 @@ fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
         }
     }
 
-    let mut buf = [0u8; PROBE_PREFIX_BYTES];
-    let mut read = 0;
-    while read < buf.len() {
-        match file.read(&mut buf[read..]) {
-            Ok(0) => break,
-            Ok(n) => read += n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
+    let mut bounded = BoundedFileReader::new(&mut file, PROBE_READ_BUDGET_BYTES);
+    let reader_result = FileFormat::from_reader(&mut bounded);
+    let exhausted = bounded.exhausted;
 
-    let fmt = FileFormat::from_bytes(&buf[..read]);
+    let fmt = match reader_result {
+        Ok(fmt) if fmt != FileFormat::ArbitraryBinaryData && !exhausted => fmt,
+        Ok(fmt) => probe_prefix_bytes(&mut file).unwrap_or(fmt),
+        Err(_) if exhausted => probe_prefix_bytes(&mut file)?,
+        Err(_) => return None,
+    };
+
     let icon = icon_for_file_format(fmt);
     let fmt_ref = static_format_ref(fmt);
     Some(ResolvedFileType {
@@ -2208,8 +2311,10 @@ fn icon_for_file_format(fmt: FileFormat) -> EntryIcon {
         FileFormat::ApacheArrowColumnar | FileFormat::ApacheAvro | FileFormat::ApacheParquet => {
             EntryIcon::Database
         }
+        FileFormat::Id3v2 => EntryIcon::Audio,
         FileFormat::Mpeg4Part14
         | FileFormat::AdvancedSystemsFormat
+        | FileFormat::ExtensibleBinaryMetaLanguage
         | FileFormat::OggMultiplexedMedia
         | FileFormat::Realmedia => EntryIcon::Video,
         _ => match fmt.kind() {
@@ -2656,19 +2761,31 @@ mod tests {
         assert_eq!(resolved_png.icon, EntryIcon::Image);
 
         // Non-UTF-8 extension does not panic and falls through to local probing.
+        // Filesystems enforcing UTF-8 filenames (e.g. macOS APFS) reject invalid bytes with EILSEQ.
         let non_utf8_ext = temp.path().join(OsStr::from_bytes(b"mystery.\xffx"));
-        fs::write(&non_utf8_ext, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
-        let probed = resolve_entry(
-            &non_utf8_ext,
-            EntryKind::File,
-            ProbePolicy::ProbeUnknownLocal,
-        );
-        assert_eq!(probed.icon, EntryIcon::Image);
-        assert!(probed.probed);
+        let symlink_target = match fs::write(&non_utf8_ext, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        {
+            Ok(()) => {
+                let probed = resolve_entry(
+                    &non_utf8_ext,
+                    EntryKind::File,
+                    ProbePolicy::ProbeUnknownLocal,
+                );
+                assert_eq!(probed.icon, EntryIcon::Image);
+                assert!(probed.probed);
+                non_utf8_ext
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                let fallback = temp.path().join("mystery_utf8_fallback");
+                fs::write(&fallback, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+                fallback
+            }
+            Err(error) => panic!("failed to write non-UTF-8 test file: {error}"),
+        };
 
         // Symlink pointing to PNG is never followed, even if EntryKind::File is passed (TOCTOU guard).
         let link_path = temp.path().join("link_to_png");
-        symlink(&non_utf8_ext, &link_path).unwrap();
+        symlink(&symlink_target, &link_path).unwrap();
         let as_symlink = resolve_entry(
             &link_path,
             EntryKind::Symlink,
@@ -2693,5 +2810,60 @@ mod tests {
             assert_eq!(resolved_locked.icon, EntryIcon::File);
             assert!(!resolved_locked.probed);
         }
+    }
+
+    #[test]
+    fn trim_incomplete_utf8_suffix_handles_all_boundaries() {
+        assert_eq!(trim_incomplete_utf8_suffix(b""), b"");
+        assert_eq!(trim_incomplete_utf8_suffix(b"hello"), b"hello");
+
+        // Complete 2-, 3-, and 4-byte UTF-8 sequences stay untouched.
+        assert_eq!(
+            trim_incomplete_utf8_suffix("café".as_bytes()),
+            "café".as_bytes()
+        );
+        assert_eq!(
+            trim_incomplete_utf8_suffix("hi中".as_bytes()),
+            "hi中".as_bytes()
+        );
+        assert_eq!(
+            trim_incomplete_utf8_suffix("go🦀".as_bytes()),
+            "go🦀".as_bytes()
+        );
+
+        // Truncated 2-byte sequence (1 of 2 bytes).
+        assert_eq!(trim_incomplete_utf8_suffix(b"caf\xc3"), b"caf");
+        // Truncated 3-byte sequence (1 of 3 and 2 of 3 bytes).
+        assert_eq!(trim_incomplete_utf8_suffix(b"hi\xe4"), b"hi");
+        assert_eq!(trim_incomplete_utf8_suffix(b"hi\xe4\xb8"), b"hi");
+        // Truncated 4-byte sequence (1, 2, and 3 of 4 bytes).
+        assert_eq!(trim_incomplete_utf8_suffix(b"go\xf0"), b"go");
+        assert_eq!(trim_incomplete_utf8_suffix(b"go\xf0\x9f"), b"go");
+        assert_eq!(trim_incomplete_utf8_suffix(b"go\xf0\x9f\xa6"), b"go");
+
+        // Standalone continuation bytes without a lead byte are left unchanged.
+        assert_eq!(trim_incomplete_utf8_suffix(b"\x80\x80"), b"\x80\x80");
+        assert_eq!(
+            trim_incomplete_utf8_suffix(b"\x80\x80\x80\x80"),
+            b"\x80\x80\x80\x80"
+        );
+    }
+
+    #[test]
+    fn bounded_file_reader_caps_cumulative_reads_and_marks_exhausted() {
+        use std::io::Cursor;
+
+        let data = vec![b'x'; 32];
+        let mut reader = BoundedFileReader::new(Cursor::new(data), 10);
+        let mut buf = [0u8; 6];
+
+        assert_eq!(reader.read(&mut buf).unwrap(), 6);
+        assert!(!reader.exhausted);
+        assert_eq!(reader.read(&mut buf).unwrap(), 4);
+        assert!(!reader.exhausted);
+
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(reader.exhausted);
     }
 }
