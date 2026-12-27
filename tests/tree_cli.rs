@@ -70,11 +70,11 @@ fn binary(cwd: &Path) -> Command {
         .env_remove("ZDIRSTAT_MOUSE")
         .env_remove("ZDIRSTAT_READ_ONLY")
         .env_remove("ZDIRSTAT_FPS")
-        .env_remove("ZDIRSTAT_TREE_DEPTH")
-        .env_remove("ZDIRSTAT_TREE_DISPLAY_DEPTH")
-        .env_remove("ZDIRSTAT_TREE_SUMMARIZE")
-        .env_remove("ZDIRSTAT_TREE_SORT")
-        .env_remove("ZDIRSTAT_TREE_BARS")
+        .env_remove("ZDIRSTAT_DEPTH")
+        .env_remove("ZDIRSTAT_DISPLAY_DEPTH")
+        .env_remove("ZDIRSTAT_SUMMARIZE")
+        .env_remove("ZDIRSTAT_SORT")
+        .env_remove("ZDIRSTAT_BARS")
         .env_remove("EZA_ICONS_AUTO")
         .env_remove("NERD_FONT")
         .env_remove("TERM_PROGRAM")
@@ -3552,8 +3552,8 @@ bars = false
         .env("ZDIRSTAT_OUTPUT", "text")
         .env("ZDIRSTAT_COLOR", "never")
         .env("ZDIRSTAT_GLYPHS", "utf8")
-        .env("ZDIRSTAT_TREE_SORT", "name")
-        .env("ZDIRSTAT_TREE_SUMMARIZE", "false")
+        .env("ZDIRSTAT_SORT", "name")
+        .env("ZDIRSTAT_SUMMARIZE", "false")
         .args([
             "tree",
             "--indexed=false",
@@ -3574,7 +3574,7 @@ bars = false
     assert!(env_text.contains(" · apparent · sort: name · depth 2"));
     assert!(
         !env_text.contains(" more"),
-        "ZDIRSTAT_TREE_SUMMARIZE=false must disable truncation"
+        "ZDIRSTAT_SUMMARIZE=false must disable truncation"
     );
 
     // CLI `--color=always --ascii --json` beats env vars!

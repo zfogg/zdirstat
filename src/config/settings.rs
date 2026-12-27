@@ -297,11 +297,11 @@ pub(super) const ENV_ICONS: &str = "ZDIRSTAT_ICONS";
 pub(super) const ENV_MOUSE: &str = "ZDIRSTAT_MOUSE";
 pub(super) const ENV_READ_ONLY: &str = "ZDIRSTAT_READ_ONLY";
 pub(super) const ENV_FPS: &str = "ZDIRSTAT_FPS";
-pub(super) const ENV_TREE_DEPTH: &str = "ZDIRSTAT_TREE_DEPTH";
-pub(super) const ENV_TREE_DISPLAY_DEPTH: &str = "ZDIRSTAT_TREE_DISPLAY_DEPTH";
-pub(super) const ENV_TREE_SUMMARIZE: &str = "ZDIRSTAT_TREE_SUMMARIZE";
-pub(super) const ENV_TREE_SORT: &str = "ZDIRSTAT_TREE_SORT";
-pub(super) const ENV_TREE_BARS: &str = "ZDIRSTAT_TREE_BARS";
+pub(super) const ENV_TREE_DEPTH: &str = "ZDIRSTAT_DEPTH";
+pub(super) const ENV_TREE_DISPLAY_DEPTH: &str = "ZDIRSTAT_DISPLAY_DEPTH";
+pub(super) const ENV_TREE_SUMMARIZE: &str = "ZDIRSTAT_SUMMARIZE";
+pub(super) const ENV_TREE_SORT: &str = "ZDIRSTAT_SORT";
+pub(super) const ENV_TREE_BARS: &str = "ZDIRSTAT_BARS";
 
 pub(super) fn parse_color_choice(raw: &str) -> Option<ColorChoice> {
     let trimmed = raw.trim();
