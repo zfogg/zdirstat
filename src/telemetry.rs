@@ -32,7 +32,33 @@ pub(crate) static INSTRUMENTATION: Instrumentation = Instrumentation::new(
 const HTTP_LOCAL: &str = "http://127.0.0.1:29462";
 const GRPC_LOCAL: &str = "http://127.0.0.1:29463";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const CLI_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(25);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
+const SHUTDOWN_TIMEOUT_NS_VARS: [&str; 2] = [
+    "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS",
+    "GOTEL_SHUTDOWN_TIMEOUT_NS",
+];
+
+/// Active telemetry runtime paired with its resolved shutdown deadline.
+pub struct TelemetryRuntime {
+    runtime: Runtime,
+    shutdown_timeout: Duration,
+}
+
+fn resolve_shutdown_timeout(mode: Mode, environment: &Environment) -> Duration {
+    for key in SHUTDOWN_TIMEOUT_NS_VARS {
+        if let Some(raw) = environment.process(key).and_then(|value| value.to_str())
+            && let Ok(nanos) = raw.trim().parse::<u64>()
+        {
+            return Duration::from_nanos(nanos);
+        }
+    }
+    match mode {
+        Mode::Cli => CLI_SHUTDOWN_TIMEOUT,
+        Mode::Tui | Mode::ForegroundServer | Mode::Daemon => SHUTDOWN_TIMEOUT,
+    }
+}
 
 thread_local! {
     static SUPPRESS_TRACING: Cell<u32> = const { Cell::new(0) };
@@ -115,7 +141,7 @@ impl Mode {
 }
 
 /// Initialize telemetry for the selected route unless launch settings disabled it.
-pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
+pub fn initialize(mode: Mode, environment: &Environment) -> Option<TelemetryRuntime> {
     if environment
         .process("OTEL_SDK_DISABLED")
         .and_then(|value| value.to_str())
@@ -129,7 +155,7 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
         && !process::collector_available(
             &config,
             collector_defaults(environment),
-            Duration::from_millis(25),
+            CLI_PROBE_TIMEOUT,
         )
     {
         return None;
@@ -150,7 +176,10 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
             "zdirstat.process.memory.peak",
         );
     }
-    Some(runtime)
+    Some(TelemetryRuntime {
+        runtime,
+        shutdown_timeout: resolve_shutdown_timeout(mode, environment),
+    })
 }
 
 pub(crate) fn axum_tracer() -> Option<gotel::tracers::axum::Tracer> {
@@ -177,9 +206,13 @@ pub fn meter() -> Meter {
 }
 
 /// Give exporters a bounded period to finish after application work.
-pub fn shutdown(runtime: Option<Runtime>) {
-    if let Some(runtime) = runtime {
-        runtime.shutdown(SHUTDOWN_TIMEOUT);
+pub fn shutdown(runtime: Option<TelemetryRuntime>) {
+    if let Some(TelemetryRuntime {
+        runtime,
+        shutdown_timeout,
+    }) = runtime
+    {
+        runtime.shutdown(shutdown_timeout);
     }
 }
 
@@ -257,5 +290,38 @@ mod collector_defaults_tests {
         assert_eq!(traced, 2);
         assert!(!tracing_suppressed());
         sample_tracing(&counter, 1, || assert!(!tracing_suppressed()));
+    }
+
+    #[test]
+    fn shutdown_timeout_honors_nanosecond_env_vars_and_mode_defaults() {
+        let empty = Environment::from_process([]);
+        assert_eq!(
+            resolve_shutdown_timeout(Mode::Cli, &empty),
+            CLI_SHUTDOWN_TIMEOUT
+        );
+        assert_eq!(
+            resolve_shutdown_timeout(Mode::Daemon, &empty),
+            SHUTDOWN_TIMEOUT
+        );
+
+        let via_gotel =
+            Environment::from_process([("GOTEL_SHUTDOWN_TIMEOUT_NS".into(), "15000000".into())]);
+        assert_eq!(
+            resolve_shutdown_timeout(Mode::Cli, &via_gotel),
+            Duration::from_nanos(15_000_000)
+        );
+        assert_eq!(
+            resolve_shutdown_timeout(Mode::Daemon, &via_gotel),
+            Duration::from_nanos(15_000_000)
+        );
+
+        let via_zdirstat = Environment::from_process([
+            ("GOTEL_SHUTDOWN_TIMEOUT_NS".into(), "99000000".into()),
+            ("ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS".into(), "2500000".into()),
+        ]);
+        assert_eq!(
+            resolve_shutdown_timeout(Mode::Cli, &via_zdirstat),
+            Duration::from_nanos(2_500_000)
+        );
     }
 }

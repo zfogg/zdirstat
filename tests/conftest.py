@@ -225,12 +225,15 @@ def isolated_env(tmp_path: Path) -> dict[str, str]:
 
     env = os.environ.copy()
     env["ZDIRSTAT_ENDPOINT"] = "http://127.0.0.1:1"
-    env["OTEL_SDK_DISABLED"] = "true"
+    env["ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS"] = "5000000"
     env["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "100000"
     env["HOME"] = str(home)
     env["XDG_STATE_HOME"] = str(state)
     env["XDG_CONFIG_HOME"] = str(config)
     env.pop("ZDIRSTAT_PROFILE_OUTPUT", None)
+    env.pop("OTEL_SDK_DISABLED", None)
+    env.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+    env.pop("GOTEL_SHUTDOWN_TIMEOUT_NS", None)
     return env
 
 
@@ -246,6 +249,7 @@ def run_zdirstat(
         args: list[str],
         *,
         env_overrides: dict[str, str] | None = None,
+        env_unset: list[str] | None = None,
         use_sudo: bool = False,
         timeout: float = 120.0,
     ) -> RunResult:
@@ -256,6 +260,9 @@ def run_zdirstat(
 
         env = isolated_env.copy()
         env["ZDIRSTAT_PROFILE_OUTPUT"] = str(profile_path)
+        if env_unset:
+            for key in env_unset:
+                env.pop(key, None)
         if env_overrides:
             env.update(env_overrides)
 
@@ -263,7 +270,7 @@ def run_zdirstat(
             cmd = [
                 "sudo",
                 "-n",
-                "OTEL_SDK_DISABLED=true",
+                "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS=5000000",
                 f"ZDIRSTAT_PROFILE_OUTPUT={profile_path}",
                 f"ZDIRSTAT_ENDPOINT={env['ZDIRSTAT_ENDPOINT']}",
                 str(zdirstat_bin),

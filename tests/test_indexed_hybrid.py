@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import socket
 import time
 import urllib.request
 from collections.abc import Callable
@@ -952,3 +953,119 @@ def test_ingest_rejects_stale_timestamp_upsert_race(
         assert res_dir.returncode == 0, res_dir.stderr
         assert res_dir.profile.o1_fast_path is True
         assert res_dir.profile.apparent_bytes == tree.total_apparent_bytes
+
+
+@pytest.mark.parametrize("otel_mode", ["disabled", "spaniel", "dead_port"])
+def test_otel_telemetry_overhead_across_configs(
+    otel_mode: str,
+    make_tree: Callable[..., TreeSpec],
+    run_zdirstat: Callable[..., RunResult],
+) -> None:
+    """OTEL enabled (Spaniel or unreachable port) adds negligible CLI latency."""
+    tree = make_tree(f"otel_{otel_mode}", num_dirs=4, files_per_dir=15, base_size=256)
+    base_args = [
+        "--indexed=false",
+        "--scan-method",
+        "walk",
+        "--metric",
+        "apparent",
+        str(tree.root),
+    ]
+
+    if otel_mode == "disabled":
+        res = run_zdirstat(
+            base_args,
+            env_overrides={"OTEL_SDK_DISABLED": "true"},
+            env_unset=[
+                "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS",
+                "GOTEL_SHUTDOWN_TIMEOUT_NS",
+            ],
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.profile.apparent_bytes == tree.total_apparent_bytes
+        assert res.wall_ms < 250.0, f"disabled OTEL unexpectedly slow: {res.wall_ms}ms"
+        return
+
+    if otel_mode == "spaniel":
+        try:
+            with socket.create_connection(("127.0.0.1", 29462), timeout=0.5):
+                pass
+        except OSError:
+            pytest.skip("Spaniel OTLP collector is not listening on 127.0.0.1:29462")
+
+        # 1. With explicit nanosecond shutdown cap (5ms = 5_000_000 ns):
+        res_ns = run_zdirstat(
+            base_args,
+            env_overrides={
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:29462",
+                "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS": "5000000",
+            },
+            env_unset=["OTEL_SDK_DISABLED", "GOTEL_SHUTDOWN_TIMEOUT_NS"],
+        )
+        assert res_ns.returncode == 0, res_ns.stderr
+        assert res_ns.profile.apparent_bytes == tree.total_apparent_bytes
+        assert res_ns.wall_ms < 200.0, (
+            f"Spaniel OTEL with 5ms ns cap took {res_ns.wall_ms:.1f}ms"
+        )
+
+        # 2. With default CLI shutdown cap (no env override): must not stall ~1000ms.
+        res_default = run_zdirstat(
+            base_args,
+            env_overrides={"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:29462"},
+            env_unset=[
+                "OTEL_SDK_DISABLED",
+                "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS",
+                "GOTEL_SHUTDOWN_TIMEOUT_NS",
+            ],
+        )
+        assert res_default.returncode == 0, res_default.stderr
+        assert res_default.profile.apparent_bytes == tree.total_apparent_bytes
+        assert res_default.wall_ms < 350.0, (
+            f"Spaniel OTEL with default CLI cap stalled: {res_default.wall_ms:.1f}ms"
+        )
+        return
+
+    # otel_mode == "dead_port": bind an ephemeral port, close it, and verify in Python
+    # that nothing is listening there before pointing OTEL at it.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify:
+        verify.settimeout(0.5)
+        err_code = verify.connect_ex(("127.0.0.1", dead_port))
+        assert err_code != 0, f"Expected nothing listening on 127.0.0.1:{dead_port}"
+
+    # 1. With explicit nanosecond shutdown cap (5ms = 5_000_000 ns):
+    res_dead_ns = run_zdirstat(
+        base_args,
+        env_overrides={
+            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{dead_port}",
+            "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS": "5000000",
+        },
+        env_unset=["OTEL_SDK_DISABLED", "GOTEL_SHUTDOWN_TIMEOUT_NS"],
+    )
+    assert res_dead_ns.returncode == 0, res_dead_ns.stderr
+    assert res_dead_ns.stderr == ""
+    assert res_dead_ns.profile.apparent_bytes == tree.total_apparent_bytes
+    assert res_dead_ns.wall_ms < 200.0, (
+        f"Dead-port OTEL with 5ms ns cap took {res_dead_ns.wall_ms:.1f}ms"
+    )
+
+    # 2. With default CLI shutdown cap (no env override): must not stall ~950ms.
+    res_dead_default = run_zdirstat(
+        base_args,
+        env_overrides={"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{dead_port}"},
+        env_unset=[
+            "OTEL_SDK_DISABLED",
+            "ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS",
+            "GOTEL_SHUTDOWN_TIMEOUT_NS",
+        ],
+    )
+    assert res_dead_default.returncode == 0, res_dead_default.stderr
+    assert res_dead_default.stderr == ""
+    assert res_dead_default.profile.apparent_bytes == tree.total_apparent_bytes
+    assert res_dead_default.wall_ms < 350.0, (
+        f"OTEL pointing at dead port {dead_port} stalled: "
+        f"{res_dead_default.wall_ms:.1f}ms"
+    )
