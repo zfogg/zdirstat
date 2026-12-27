@@ -2,5 +2,5 @@
   "name": "zdirstat-mcp",
   "displayName": "zdirstat MCP",
   "version": "1.0.0",
-  "description": "Project-scoped Spaniel MCP server for zdirstat."
+  "description": "Contains Spaniel, a small OTel collector tool you can use to build and debug; consult its dashboards, alerts, and telemetry data as you work."
 }
