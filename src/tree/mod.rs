@@ -14,6 +14,10 @@ use crate::{
 
 pub use crate::tui::tree::TreeSort;
 
+pub mod render;
+
+pub use render::{IconMode, RenderOptions, render_tree, render_tree_styled};
+
 #[derive(Debug, thiserror::Error)]
 pub enum TreeError {
     #[error(transparent)]
