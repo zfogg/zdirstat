@@ -32,11 +32,11 @@ use tokio::{
 
 use super::{
     CachedViewOutcome, CachedViewRequest, CachedViewResponse, ForceRefreshState,
-    ForceRefreshStatus, ForceRefreshTicket, Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter,
-    Progress, Query, QueryRequest, QueryResult, ReconcileReply, ReconcileRequest, Refresh,
-    RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest, SnapshotData,
-    SnapshotResponse, SnapshotSync, Status, StreamAck, StreamEvent, codec::path::FORMAT,
-    listener::Token,
+    ForceRefreshStatus, ForceRefreshTicket, Gap, IngestRequest, IngestResponse, MAX_QUERY_PAGE,
+    PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest, QueryResult, ReconcileReply,
+    ReconcileRequest, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
+    SnapshotData, SnapshotResponse, SnapshotSync, Status, StreamAck, StreamEvent,
+    codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -1600,6 +1600,10 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/cached-view", post(cached_view))
+            .route(
+                "/v1/ingest",
+                post(ingest).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            )
             .route("/v1/scoped-snapshot", post(scoped_snapshot))
             .route("/v1/query", post(query))
             .route("/v1/root-query", post(root_query))
@@ -2054,6 +2058,57 @@ fn snapshot_sync(
     }
     sync.incomplete_dirs = incomplete_dirs;
     sync
+}
+
+async fn ingest(
+    State(api): State<Api>,
+    request: Result<Json<IngestRequest>, JsonRejection>,
+) -> Result<Json<IngestResponse>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let kind = match request {
+        IngestRequest::Delta { scope, changes } => crate::daemon::ClientIngestKind::Delta {
+            scope,
+            changes: changes.into_iter().map(Into::into).collect(),
+        },
+        IngestRequest::FullRoot { root, entries } => crate::daemon::ClientIngestKind::FullRoot {
+            root,
+            entries: entries
+                .into_iter()
+                .map(|entry| (entry.observation.into(), entry.coverage))
+                .collect(),
+        },
+    };
+    let Some(receiver) = api.inner.refresh.ingest(kind) else {
+        return Ok(Json(IngestResponse {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+            read_only: true,
+        }));
+    };
+    let report = match timeout(REQUEST_TIMEOUT, receiver).await {
+        Ok(Ok(Ok(report))) => report,
+        Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {
+            return Ok(Json(IngestResponse {
+                accepted: false,
+                committed_changes: 0,
+                revision: None,
+                watching: false,
+                deferred: true,
+                read_only: false,
+            }));
+        }
+    };
+    Ok(Json(IngestResponse {
+        accepted: report.accepted,
+        committed_changes: report.committed_changes,
+        revision: report.revision,
+        watching: report.watching,
+        deferred: report.deferred,
+        read_only: false,
+    }))
 }
 
 async fn cached_view(

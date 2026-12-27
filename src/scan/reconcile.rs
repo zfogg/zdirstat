@@ -77,6 +77,111 @@ impl ReconcileStats {
 pub struct ReconciledSnapshot {
     pub snapshot: Snapshot,
     pub stats: ReconcileStats,
+    /// Verified minimal delta (`Remove` and `Put` changes) between the cached base snapshot
+    /// and the reconciled result, ready to write back to the index DB.
+    pub changes: Vec<crate::index::Change>,
+}
+
+/// Convert a [`Snapshot`] into shallowest-first `(Observation, Coverage)` pairs for DB ingestion.
+pub fn snapshot_to_entries(snapshot: &Snapshot) -> Vec<(Observation, Coverage)> {
+    let fallback_at = snapshot.times().finished_at;
+    let mut entries: Vec<_> = snapshot.entries().filter(|entry| !entry.stale).collect();
+    entries.sort_by_key(|entry| entry.path.components().count());
+    entries
+        .into_iter()
+        .map(|entry| {
+            (
+                Observation {
+                    path: entry.path.clone(),
+                    kind: entry.kind,
+                    object: entry.object,
+                    links: None,
+                    bytes: entry.observed_bytes,
+                    observed_at: entry.observed_at.unwrap_or(fallback_at),
+                    modified_at: entry.modified_at,
+                    created_at: entry.created_at,
+                },
+                entry.coverage,
+            )
+        })
+        .collect()
+}
+
+/// Compute the minimal verified `Change` list (`Remove`s + shallowest-first `Put`s)
+/// transforming `base` into `reconciled`, skipping stale retained entries.
+pub fn diff_snapshot_changes(base: &Snapshot, reconciled: &Snapshot) -> Vec<crate::index::Change> {
+    let finished_at = reconciled.times().finished_at;
+    let base_by_path: FxHashMap<&Path, &Entry> = base
+        .entries()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect();
+    let new_by_path: FxHashMap<&Path, &Entry> = reconciled
+        .entries()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect();
+
+    // Collect top-most removed paths (skip children of an already-removed parent).
+    let mut removed: Vec<&Path> = base
+        .entries()
+        .filter(|entry| !new_by_path.contains_key(entry.path.as_path()))
+        .map(|entry| entry.path.as_path())
+        .collect();
+    removed.sort_by_key(|path| path.components().count());
+    let mut removed_set: FxHashSet<&Path> = FxHashSet::default();
+    let mut changes = Vec::new();
+    for path in removed {
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| removed_set.contains(ancestor))
+        {
+            continue;
+        }
+        removed_set.insert(path);
+        changes.push(crate::index::Change::Remove {
+            path: path.to_path_buf(),
+            at: finished_at,
+        });
+    }
+
+    // Collect added or updated entries shallowest-first so parents precede children.
+    let mut upserts: Vec<&Entry> = reconciled
+        .entries()
+        .filter(|entry| {
+            if entry.stale {
+                return false;
+            }
+            match base_by_path.get(entry.path.as_path()) {
+                None => true,
+                Some(old) => {
+                    old.stale
+                        || old.kind != entry.kind
+                        || old.object != entry.object
+                        || old.observed_bytes != entry.observed_bytes
+                        || old.modified_at != entry.modified_at
+                        || old.created_at != entry.created_at
+                        || old.coverage != entry.coverage
+                }
+            }
+        })
+        .collect();
+    upserts.sort_by_key(|entry| entry.path.components().count());
+    for entry in upserts {
+        changes.push(crate::index::Change::Put {
+            observation: Observation {
+                path: entry.path.clone(),
+                kind: entry.kind,
+                object: entry.object,
+                links: None,
+                bytes: entry.observed_bytes,
+                observed_at: entry.observed_at.unwrap_or(finished_at),
+                modified_at: entry.modified_at,
+                created_at: entry.created_at,
+            },
+            coverage: entry.coverage,
+        });
+    }
+    changes
 }
 
 /// Observe a single filesystem path with 1 `stat` syscall.
@@ -246,6 +351,7 @@ pub fn reconcile_snapshot(
                 entries_updated: 0,
                 entries_removed: 0,
             },
+            changes: Vec::new(),
         });
     }
 
@@ -589,6 +695,7 @@ fn reconcile_level1<'a>(
                 entries_updated: 0,
                 entries_removed: 0,
             },
+            changes: Vec::new(),
         });
     }
 
@@ -1773,7 +1880,12 @@ fn finalize_snapshot(
         issues,
     )
     .map_err(io::Error::other)?;
-    Ok(ReconciledSnapshot { snapshot, stats })
+    let changes = diff_snapshot_changes(base, &snapshot);
+    Ok(ReconciledSnapshot {
+        snapshot,
+        stats,
+        changes,
+    })
 }
 
 #[cfg(test)]

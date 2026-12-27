@@ -113,6 +113,13 @@ pub trait Refresh: Send + Sync + 'static {
     fn scope_sync(&self, _root: &Path, _scope: &Path) -> Option<SnapshotSync> {
         None
     }
+    fn ingest(
+        &self,
+        _kind: crate::daemon::ClientIngestKind,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<crate::daemon::ClientIngestReport, String>>>
+    {
+        None
+    }
 }
 
 pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
@@ -400,6 +407,130 @@ pub struct CachedViewResponse {
     pub watermark: Revision,
     #[serde(flatten)]
     pub outcome: CachedViewOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestObservation {
+    #[serde(with = "codec::path")]
+    pub path: PathBuf,
+    pub kind: crate::snapshot::EntryKind,
+    pub object: Option<crate::snapshot::ObjectId>,
+    pub links: Option<u64>,
+    pub bytes: crate::snapshot::ByteSizes,
+    #[serde(with = "codec::time")]
+    pub observed_at: SystemTime,
+    #[serde(with = "codec::optional_time")]
+    pub modified_at: Option<SystemTime>,
+    #[serde(with = "codec::optional_time")]
+    pub created_at: Option<SystemTime>,
+}
+
+impl From<crate::scan::Observation> for IngestObservation {
+    fn from(obs: crate::scan::Observation) -> Self {
+        Self {
+            path: obs.path,
+            kind: obs.kind,
+            object: obs.object,
+            links: obs.links,
+            bytes: obs.bytes,
+            observed_at: obs.observed_at,
+            modified_at: obs.modified_at,
+            created_at: obs.created_at,
+        }
+    }
+}
+
+impl From<IngestObservation> for crate::scan::Observation {
+    fn from(obs: IngestObservation) -> Self {
+        Self {
+            path: obs.path,
+            kind: obs.kind,
+            object: obs.object,
+            links: obs.links,
+            bytes: obs.bytes,
+            observed_at: obs.observed_at,
+            modified_at: obs.modified_at,
+            created_at: obs.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IngestChange {
+    Put {
+        observation: IngestObservation,
+        coverage: crate::snapshot::Coverage,
+    },
+    Remove {
+        #[serde(with = "codec::path")]
+        path: PathBuf,
+        #[serde(with = "codec::time")]
+        at: SystemTime,
+    },
+}
+
+impl From<crate::index::Change> for Option<IngestChange> {
+    fn from(change: crate::index::Change) -> Self {
+        match change {
+            crate::index::Change::Put {
+                observation,
+                coverage,
+            } => Some(IngestChange::Put {
+                observation: observation.into(),
+                coverage,
+            }),
+            crate::index::Change::Remove { path, at } => Some(IngestChange::Remove { path, at }),
+            _ => None,
+        }
+    }
+}
+
+impl From<IngestChange> for crate::index::Change {
+    fn from(change: IngestChange) -> Self {
+        match change {
+            IngestChange::Put {
+                observation,
+                coverage,
+            } => Self::Put {
+                observation: observation.into(),
+                coverage,
+            },
+            IngestChange::Remove { path, at } => Self::Remove { path, at },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestEntry {
+    pub observation: IngestObservation,
+    pub coverage: crate::snapshot::Coverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IngestRequest {
+    Delta {
+        #[serde(with = "codec::path")]
+        scope: PathBuf,
+        changes: Vec<IngestChange>,
+    },
+    FullRoot {
+        #[serde(with = "codec::path")]
+        root: PathBuf,
+        entries: Vec<IngestEntry>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestResponse {
+    pub accepted: bool,
+    pub committed_changes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    pub watching: bool,
+    pub deferred: bool,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

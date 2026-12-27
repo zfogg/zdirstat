@@ -693,6 +693,42 @@ pub(super) fn try_cached_view(
                         if live.kind != zdirstat::snapshot::EntryKind::Directory {
                             let snapshot =
                                 zdirstat::scan::reconcile::single_file_snapshot(&entry.path)?;
+                            let wb_started = std::time::Instant::now();
+                            let mut wb_changes = vec![api::IngestChange::Put {
+                                observation: live.into(),
+                                coverage: zdirstat::snapshot::Coverage::Complete,
+                            }];
+                            if let Some(parent) = entry.path.parent()
+                                && let Ok((parent_live, parent_issues)) =
+                                    zdirstat::scan::reconcile::observe_single_path(parent)
+                                && parent_issues.is_empty()
+                                && parent_live.kind == zdirstat::snapshot::EntryKind::Directory
+                            {
+                                wb_changes.push(api::IngestChange::Put {
+                                    observation: parent_live.into(),
+                                    coverage: zdirstat::snapshot::Coverage::Complete,
+                                });
+                            }
+                            let wb_req = api::IngestRequest::Delta {
+                                scope: entry.path.clone(),
+                                changes: wb_changes,
+                            };
+                            let wb_resp = runtime
+                                .block_on(async {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        client.ingest(&wb_req),
+                                    )
+                                    .await
+                                })
+                                .ok()
+                                .and_then(Result::ok);
+                            let wb_ms = wb_started.elapsed().as_secs_f64() * 1000.0;
+                            let wb_committed = wb_resp
+                                .as_ref()
+                                .is_some_and(|r| r.accepted && r.committed_changes > 0);
+                            let wb_entries =
+                                wb_resp.as_ref().map_or(0, |r| r.committed_changes as u64);
                             zdirstat::profile::update(|p| {
                                 p.mode = "server_o1_file_inflight_refresh".into();
                                 p.scan_method = "indexed".into();
@@ -708,11 +744,18 @@ pub(super) fn try_cached_view(
                                 p.files_reused = 0;
                                 p.entries_updated = 1;
                                 p.total_entries = 1;
+                                p.writeback_attempted = true;
+                                p.writeback_committed = wb_committed;
+                                p.writeback_entries = wb_entries;
+                                p.writeback_ms = wb_ms;
                             });
-                            let catch_up = sync
-                                .watched
-                                .then(|| start_catch_up(client, target))
-                                .flatten();
+                            let catch_up = if wb_committed {
+                                None
+                            } else {
+                                sync.watched
+                                    .then(|| start_catch_up(client, target))
+                                    .flatten()
+                            };
                             return Ok(CachedViewResult::Snapshot { snapshot, catch_up });
                         }
                         return Ok(CachedViewResult::NeedsOpen);
@@ -903,6 +946,38 @@ pub(super) fn open(
             match reconciled {
                 Ok(reconciled) => {
                     let stats = &reconciled.stats;
+                    let mut wb_attempted = false;
+                    let mut wb_committed = false;
+                    let mut wb_entries = 0u64;
+                    let mut wb_ms = 0.0;
+                    let mut wb_watching = false;
+                    if !stats.zero_walk_fresh && !reconciled.changes.is_empty() {
+                        let changes: Vec<api::IngestChange> = reconciled
+                            .changes
+                            .into_iter()
+                            .filter_map(Option::<api::IngestChange>::from)
+                            .collect();
+                        if !changes.is_empty() {
+                            wb_attempted = true;
+                            let wb_started = std::time::Instant::now();
+                            let wb_req = api::IngestRequest::Delta {
+                                scope: root.clone(),
+                                changes,
+                            };
+                            if let Ok(Ok(resp)) = runtime.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client.ingest(&wb_req),
+                                )
+                                .await
+                            }) {
+                                wb_committed = resp.accepted && resp.committed_changes > 0;
+                                wb_entries = resp.committed_changes as u64;
+                                wb_watching = resp.watching;
+                            }
+                            wb_ms = wb_started.elapsed().as_secs_f64() * 1000.0;
+                        }
+                    }
                     zdirstat::profile::update(|p| {
                         p.mode = if stats.zero_walk_fresh {
                             "server_fresh_snapshot".into()
@@ -927,8 +1002,12 @@ pub(super) fn open(
                         p.entries_added = stats.entries_added;
                         p.entries_updated = stats.entries_updated;
                         p.entries_removed = stats.entries_removed;
+                        p.writeback_attempted = wb_attempted;
+                        p.writeback_committed = wb_committed;
+                        p.writeback_entries = wb_entries;
+                        p.writeback_ms = wb_ms;
                     });
-                    let catch_up = if reconciled.stats.zero_walk_fresh {
+                    let catch_up = if stats.zero_walk_fresh || (wb_committed && wb_watching) {
                         None
                     } else {
                         start_catch_up(client, root)
@@ -993,6 +1072,128 @@ pub(super) fn open(
         .await
     })?;
     Ok((snapshot, None))
+}
+
+/// Push a locally-scanned directory snapshot back to a loopback writable index server
+/// so subsequent queries hit the DB in O(1). Best-effort: never fails the CLI render.
+pub(super) fn writeback_full_root_to_server(
+    config: &Config,
+    args: &ArgMatches,
+    snapshot: &Snapshot,
+) {
+    const MAX_HTTP_INGEST_ENTRIES: usize = 100_000;
+    if snapshot.archive().is_some()
+        || snapshot.root().kind != zdirstat::snapshot::EntryKind::Directory
+        || snapshot.entries().len() > MAX_HTTP_INGEST_ENTRIES
+    {
+        return;
+    }
+    let Ok(client) = client(config, args) else {
+        return;
+    };
+    if !client.is_loopback() {
+        return;
+    }
+    let Ok(runtime) = runtime() else {
+        return;
+    };
+    let entries: Vec<api::IngestEntry> = zdirstat::scan::reconcile::snapshot_to_entries(snapshot)
+        .into_iter()
+        .map(|(observation, coverage)| api::IngestEntry {
+            observation: observation.into(),
+            coverage,
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let wb_started = std::time::Instant::now();
+    let req = api::IngestRequest::FullRoot {
+        root: snapshot.root().path.clone(),
+        entries,
+    };
+    let resp = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), client.ingest(&req)).await
+        })
+        .ok()
+        .and_then(Result::ok);
+    let wb_ms = wb_started.elapsed().as_secs_f64() * 1000.0;
+    let wb_committed = resp
+        .as_ref()
+        .is_some_and(|r| r.accepted && r.committed_changes > 0);
+    let wb_entries = resp.as_ref().map_or(0, |r| r.committed_changes as u64);
+    zdirstat::profile::update(|p| {
+        p.writeback_attempted = true;
+        p.writeback_committed = wb_committed;
+        p.writeback_entries = wb_entries;
+        p.writeback_ms = wb_ms;
+    });
+}
+
+/// Write a locally-scanned directory snapshot back to the default local SQLite index
+/// under a non-blocking [`WriterLease`] so subsequent offline `--indexed=true` runs are O(1).
+pub(super) fn writeback_local_snapshot(args: &ArgMatches, snapshot: &Snapshot) {
+    if snapshot.archive().is_some()
+        || snapshot.root().kind != zdirstat::snapshot::EntryKind::Directory
+    {
+        return;
+    }
+    let Ok(database) = local_database(args) else {
+        return;
+    };
+    let Ok(data_dir) = crate::index_cli::data_dir_for_index(None, Some(&database)) else {
+        return;
+    };
+    let wb_started = std::time::Instant::now();
+    let Ok((lease, db_path)) = WriterLease::acquire_for_index(&data_dir, &database) else {
+        zdirstat::profile::update(|p| {
+            p.writeback_attempted = true;
+            p.writeback_committed = false;
+            p.writeback_ms = wb_started.elapsed().as_secs_f64() * 1000.0;
+        });
+        return;
+    };
+    let committed_entries = (|| -> Result<usize, Box<dyn std::error::Error>> {
+        let index = Index::open(&db_path)?;
+        let root = dunce::canonicalize(&snapshot.root().path)
+            .unwrap_or_else(|_| snapshot.root().path.clone());
+        let read = index.read()?;
+        // Race guard: do not clobber if another writer indexed this root in the meantime.
+        let already_indexed = read.roots()?.into_iter().any(|existing| {
+            dunce::simplified(&existing) == dunce::simplified(&root)
+                || dunce::simplified(&root).starts_with(dunce::simplified(&existing))
+        });
+        if already_indexed {
+            return Ok(0);
+        }
+        let expected = read.root_revision(&root)?;
+        drop(read);
+        let changes: Vec<zdirstat::index::Change> =
+            zdirstat::scan::reconcile::snapshot_to_entries(snapshot)
+                .into_iter()
+                .map(|(observation, coverage)| zdirstat::index::Change::Put {
+                    observation,
+                    coverage,
+                })
+                .collect();
+        let count = changes.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let update = zdirstat::index::Update::changes(root, expected, changes);
+        let rev = index.commit_revision(&[update])?;
+        Ok(if rev.is_some() { count } else { 0 })
+    })()
+    .unwrap_or(0);
+    drop(lease);
+    let wb_ms = wb_started.elapsed().as_secs_f64() * 1000.0;
+    zdirstat::profile::update(|p| {
+        p.writeback_attempted = true;
+        p.writeback_committed = committed_entries > 0;
+        p.writeback_entries = committed_entries as u64;
+        p.writeback_ms = wb_ms;
+    });
 }
 
 fn target_is_regular_file(root: &Path, canonical: &Path) -> bool {

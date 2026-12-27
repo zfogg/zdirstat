@@ -380,6 +380,14 @@ impl Refresh for ManagedRefresh {
             incomplete_dirs: Vec::new(),
         })
     }
+
+    fn ingest(
+        &self,
+        kind: zdirstat::daemon::ClientIngestKind,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<zdirstat::daemon::ClientIngestReport, String>>>
+    {
+        self.0.ingest_client_update(kind).ok()
+    }
 }
 
 /// Advertise configured roots while walk roots are admitted independently
@@ -459,6 +467,14 @@ impl Refresh for ClassifiedRefresh {
             walk_root.join(relative)
         };
         self.walk.scope_sync(&walk_root, &mapped_scope)
+    }
+
+    fn ingest(
+        &self,
+        kind: zdirstat::daemon::ClientIngestKind,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<zdirstat::daemon::ClientIngestReport, String>>>
+    {
+        self.walk.ingest(kind)
     }
 }
 

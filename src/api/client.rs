@@ -30,9 +30,9 @@ use tokio_tungstenite::{
 use url::{Host, Url};
 
 use super::{
-    CachedViewRequest, CachedViewResponse, PATH_FORMAT_HEADER, QueryRequest, QueryResult,
-    ReconcileReply, ReconcileRequest, RefreshReply, RootRequest, SnapshotResponse, Status,
-    StreamAck, StreamEvent,
+    CachedViewRequest, CachedViewResponse, IngestRequest, IngestResponse, PATH_FORMAT_HEADER,
+    QueryRequest, QueryResult, ReconcileReply, ReconcileRequest, RefreshReply, RootRequest,
+    SnapshotResponse, Status, StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
@@ -748,6 +748,10 @@ impl Client {
         request: &CachedViewRequest,
     ) -> Result<CachedViewResponse, Error> {
         self.post("/v1/cached-view", request, false).await
+    }
+
+    pub async fn ingest(&self, request: &IngestRequest) -> Result<IngestResponse, Error> {
+        self.post("/v1/ingest", request, false).await
     }
 
     /// Download a root snapshot while reporting received bytes.

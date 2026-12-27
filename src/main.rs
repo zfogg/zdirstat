@@ -1727,14 +1727,18 @@ fn dispatch(
                         appearance
                     };
                     report_scan(&snapshot, appearance);
-                    render(
+                    let rendered = render(
                         &snapshot,
                         output.take().expect("output selected"),
                         metric,
                         age_source,
                         glyphs,
                         appearance,
-                    )
+                    );
+                    if rendered.is_ok() {
+                        api_cli::writeback_local_snapshot(options, &snapshot);
+                    }
+                    rendered
                 });
                 return finish(fallback_result, appearance);
             }
@@ -1870,14 +1874,22 @@ fn dispatch(
                         appearance
                     };
                     report_scan(&snapshot, render_appearance);
-                    render(
+                    let rendered = render(
                         &snapshot,
                         output.take().expect("output selected"),
                         metric,
                         age_source,
                         glyphs,
                         render_appearance,
-                    )
+                    );
+                    if rendered.is_ok() {
+                        api_cli::writeback_full_root_to_server(
+                            config.as_ref().expect("indexed config"),
+                            options,
+                            &snapshot,
+                        );
+                    }
+                    rendered
                 });
                 return finish(fallback_result, appearance);
             }

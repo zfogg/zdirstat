@@ -397,12 +397,40 @@ impl RootState {
 struct Shared {
     roots: Mutex<BTreeMap<PathBuf, RootState>>,
     retirements: Mutex<Retirements>,
+    client_ingests: Mutex<VecDeque<ClientIngestRequest>>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
     managed_walk: AtomicBool,
     halted_by_size_cap: AtomicBool,
     #[cfg(test)]
     test_forced_scan_locks: std::sync::atomic::AtomicUsize,
+}
+
+/// Verified local observations pushed by a loopback CLI client to write back into the index DB.
+#[derive(Debug)]
+pub enum ClientIngestKind {
+    Delta {
+        scope: PathBuf,
+        changes: Vec<crate::index::Change>,
+    },
+    FullRoot {
+        root: PathBuf,
+        entries: Vec<(crate::scan::Observation, Coverage)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIngestReport {
+    pub accepted: bool,
+    pub committed_changes: usize,
+    pub revision: Option<Revision>,
+    pub watching: bool,
+    pub deferred: bool,
+}
+
+struct ClientIngestRequest {
+    kind: ClientIngestKind,
+    completion: tokio::sync::oneshot::Sender<Result<ClientIngestReport, String>>,
 }
 
 struct Retirement {
@@ -547,6 +575,7 @@ impl RefreshHandle {
         Ok(Self(Arc::new(Shared {
             roots: Mutex::new(roots),
             retirements: Mutex::new(Retirements::default()),
+            client_ingests: Mutex::new(VecDeque::new()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             managed_walk: AtomicBool::new(false),
@@ -978,6 +1007,49 @@ impl RefreshHandle {
         drop(states);
         self.0.wake();
         Ok(generation)
+    }
+
+    /// Queue verified client observations for race-free, single-writer upsert on the
+    /// daemon's worker thread.
+    pub fn ingest_client_update(
+        &self,
+        kind: ClientIngestKind,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<Result<ClientIngestReport, String>>> {
+        const MAX_CLIENT_INGESTS: usize = 32;
+        if self.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "refresh worker is stopping",
+            ));
+        }
+        if self
+            .0
+            .worker
+            .lock()
+            .map_err(|_| io::Error::other("refresh worker lock unavailable"))?
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "refresh worker is not running",
+            ));
+        }
+        let mut queue = self
+            .0
+            .client_ingests
+            .lock()
+            .map_err(|_| io::Error::other("client ingest queue unavailable"))?;
+        if queue.len() >= MAX_CLIENT_INGESTS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "client ingest queue is full",
+            ));
+        }
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+        queue.push_back(ClientIngestRequest { kind, completion });
+        drop(queue);
+        self.0.wake();
+        Ok(receiver)
     }
 
     pub fn scope_sync_state(&self, root: &Path, scope: &Path) -> Option<ScopeSyncState> {
@@ -2220,6 +2292,7 @@ fn work(
             if shared.stopping() {
                 if active.iter().all(Option::is_none) {
                     cancel_retirements(shared);
+                    cancel_client_ingests(shared);
                     break;
                 }
                 thread::park_timeout(IDLE_WAIT);
@@ -2228,6 +2301,19 @@ fn work(
             let retirement = shared.retirements.lock().unwrap().queue.pop_front();
             if let Some(retirement) = retirement {
                 process_retirement(index, shared, &publish, retirement);
+            }
+            while let Some(ingest) = shared.client_ingests.lock().unwrap().pop_front() {
+                process_client_ingest(
+                    index,
+                    settings,
+                    shared,
+                    &mut writer,
+                    &mut watches,
+                    &sender,
+                    &events,
+                    &publish,
+                    ingest,
+                );
             }
             let now = Instant::now();
             // Watch IDs remain stable for queued events; roots are only
@@ -2445,6 +2531,597 @@ fn cancel_retirements(shared: &Shared) {
             .completion
             .send(Err("refresh worker is stopping".into()));
     }
+}
+
+fn cancel_client_ingests(shared: &Shared) {
+    let requests = shared
+        .client_ingests
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect::<Vec<_>>();
+    for request in requests {
+        let _ = request
+            .completion
+            .send(Err("refresh worker is stopping".into()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_client_ingest(
+    index: &Index,
+    settings: &Settings,
+    shared: &Arc<Shared>,
+    writer: &mut RuntimeWriter,
+    watches: &mut Vec<RootWatch>,
+    watch_sender: &mpsc::SyncSender<(usize, Event)>,
+    events: &mpsc::Receiver<(usize, Event)>,
+    publish: &Publication,
+    request: ClientIngestRequest,
+) {
+    let ClientIngestRequest { kind, completion } = request;
+    if completion.is_closed() || shared.stopping() {
+        return;
+    }
+    if shared.halted_by_size_cap.load(Ordering::Acquire) {
+        let _ = completion.send(Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: true,
+        }));
+        return;
+    }
+    // Drain any in-flight kernel watcher events before validating/upserting so we never
+    // clear or overwrite newer filesystem activity.
+    apply_events(index, events, watches, shared);
+
+    let result = match kind {
+        ClientIngestKind::Delta { scope, changes } => {
+            ingest_delta(index, settings, shared, writer, publish, &scope, changes)
+        }
+        ClientIngestKind::FullRoot { root, entries } => ingest_full_root(
+            index,
+            settings,
+            shared,
+            writer,
+            watches,
+            watch_sender,
+            events,
+            publish,
+            root,
+            entries,
+        ),
+    };
+    let _ = completion.send(result);
+}
+
+fn ingest_delta(
+    index: &Index,
+    settings: &Settings,
+    shared: &Shared,
+    writer: &mut RuntimeWriter,
+    publish: &Publication,
+    scope: &Path,
+    changes: Vec<crate::index::Change>,
+) -> Result<ClientIngestReport, String> {
+    let read = index.read().map_err(|error| error.to_string())?;
+    let indexed_root = read
+        .roots()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|candidate| {
+            dunce::simplified(candidate) == dunce::simplified(scope)
+                || dunce::simplified(scope).starts_with(dunce::simplified(candidate))
+        })
+        .max_by_key(|candidate| candidate.components().count());
+    let Some(root) = indexed_root else {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    };
+
+    // Race guard #1: defer if the daemon is actively scanning this root so we never
+    // cause an expected-revision Conflict on an in-flight background scan.
+    let (active_or_pending, watched) = {
+        let states = shared.roots.lock().unwrap();
+        let state = states.get(&root).or_else(|| {
+            let simplified = dunce::simplified(&root);
+            states
+                .iter()
+                .find(|(candidate, _)| dunce::simplified(candidate) == simplified)
+                .map(|(_, state)| state)
+        });
+        match state {
+            Some(state) => (
+                state.active || state.managed_initial_pending,
+                state.watch_complete || is_readonly_mount(&root),
+            ),
+            None => (false, is_readonly_mount(&root)),
+        }
+    };
+    if active_or_pending {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: watched,
+            deferred: true,
+        });
+    }
+
+    // Race guard #2: verify local root identity with 1 stat syscall.
+    let Some(db_root) = read
+        .by_path(&root, &root)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: watched,
+            deferred: false,
+        });
+    };
+    let Ok((live_root, live_issues)) = observe_file(&root) else {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: watched,
+            deferred: false,
+        });
+    };
+    if !live_issues.is_empty()
+        || live_root.kind != EntryKind::Directory
+        || live_root.object != db_root.entry.object
+    {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: watched,
+            deferred: false,
+        });
+    }
+
+    // Race guard #3: safe per-change timestamp upsert filtering against current SQLite state.
+    let expected = read
+        .root_revision(&root)
+        .map_err(|error| error.to_string())?;
+    let mut removes = Vec::new();
+    let mut puts = Vec::new();
+    for change in changes {
+        match change {
+            crate::index::Change::Remove { path, at } => removes.push((path, at)),
+            crate::index::Change::Put {
+                observation,
+                coverage,
+            } => puts.push((observation, coverage)),
+            _ => {}
+        }
+    }
+    removes.sort_by_key(|(path, _)| path.components().count());
+    puts.sort_by_key(|(obs, _)| obs.path.components().count());
+
+    let mut filtered: Vec<crate::index::Change> = Vec::new();
+    let mut ensured_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut verified_puts: Vec<crate::scan::Observation> = Vec::new();
+    let mut verified_removes: Vec<PathBuf> = Vec::new();
+
+    for (path, at) in removes {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || !dunce::simplified(&path).starts_with(dunce::simplified(&root))
+            || dunce::simplified(&path) == dunce::simplified(&root)
+        {
+            continue;
+        }
+        let Ok(Some(current)) = read.by_path(&root, &path) else {
+            continue;
+        };
+        if current.entry.observed_at.is_some_and(|t| t >= at) {
+            continue;
+        }
+        verified_removes.push(path.clone());
+        filtered.push(crate::index::Change::Remove { path, at });
+    }
+
+    for (observation, coverage) in puts {
+        if !observation.path.is_absolute()
+            || observation
+                .path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || !dunce::simplified(&observation.path).starts_with(dunce::simplified(&root))
+        {
+            continue;
+        }
+        if let Ok(Some(current)) = read.by_path(&root, &observation.path)
+            && current
+                .entry
+                .observed_at
+                .is_some_and(|t| t >= observation.observed_at)
+        {
+            if current.entry.kind == EntryKind::Directory {
+                ensured_dirs.insert(observation.path.clone());
+            }
+            continue;
+        }
+        if dunce::simplified(&observation.path) != dunce::simplified(&root) {
+            let Some(parent) = observation.path.parent() else {
+                continue;
+            };
+            let parent_ok = ensured_dirs.contains(parent)
+                || read
+                    .by_path(&root, parent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|entry| entry.entry.kind == EntryKind::Directory);
+            if !parent_ok {
+                continue;
+            }
+        }
+        if observation.kind == EntryKind::Directory {
+            ensured_dirs.insert(observation.path.clone());
+        }
+        verified_puts.push(observation.clone());
+        filtered.push(crate::index::Change::Put {
+            observation,
+            coverage,
+        });
+    }
+    drop(read);
+
+    if filtered.is_empty() {
+        return Ok(ClientIngestReport {
+            accepted: true,
+            committed_changes: 0,
+            revision: Some(expected),
+            watching: watched,
+            deferred: false,
+        });
+    }
+
+    let change_count = filtered.len();
+    let batch_update = Update::changes(root.clone(), expected, filtered.clone());
+    let _ = submit(writer, batch_update, shared, publish, None, None);
+
+    let after_rev = index
+        .read()
+        .and_then(|r| r.root_revision(&root))
+        .map_err(|error| error.to_string())?;
+    let mut committed = if after_rev > expected {
+        change_count
+    } else {
+        // Fallback: if a single racing clock tombstone rolled back the batch,
+        // apply surviving changes individually so non-stale entries still land.
+        let mut applied = 0usize;
+        for single in filtered {
+            let rev = index
+                .read()
+                .and_then(|r| r.root_revision(&root))
+                .map_err(|error| error.to_string())?;
+            let update = Update::changes(root.clone(), rev, vec![single]);
+            let _ = submit(writer, update, shared, publish, None, None);
+            let next_rev = index
+                .read()
+                .and_then(|r| r.root_revision(&root))
+                .map_err(|error| error.to_string())?;
+            if next_rev > rev {
+                applied += 1;
+            }
+        }
+        applied
+    };
+
+    let final_rev = index
+        .read()
+        .and_then(|r| r.root_revision(&root))
+        .map_err(|error| error.to_string())?;
+
+    // Race guard #4: only clear dirty paths that STILL match the filesystem right now.
+    if committed > 0 {
+        let mut clean_paths: Vec<PathBuf> = Vec::new();
+        for obs in &verified_puts {
+            if let Ok((live, issues)) = observe_file(&obs.path)
+                && issues.is_empty()
+                && live.kind == obs.kind
+                && live.object == obs.object
+                && live.modified_at == obs.modified_at
+                && live.bytes == obs.bytes
+            {
+                clean_paths.push(obs.path.clone());
+            }
+        }
+        for path in &verified_removes {
+            if matches!(observe_file(path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                clean_paths.push(path.clone());
+            }
+        }
+        let now = Instant::now();
+        let mut states = shared.roots.lock().unwrap();
+        let state_key = if states.contains_key(&root) {
+            Some(root.clone())
+        } else {
+            let simplified = dunce::simplified(&root);
+            states
+                .keys()
+                .find(|candidate| dunce::simplified(candidate) == simplified)
+                .cloned()
+        };
+        if let Some(state) = state_key.and_then(|key| states.get_mut(&key)) {
+            for path in &clean_paths {
+                state.pending.remove(path);
+                state.managed_batch.remove(path);
+                state.retries.remove(path);
+                state.initial_file_hints.remove(path);
+            }
+            if state.watch_complete
+                && state.pending.is_empty()
+                && state.managed_batch.is_empty()
+                && state.retries.is_empty()
+                && state.last_completed.is_some()
+            {
+                state.last_completed = Some(SystemTime::now());
+                state.reconcile_at = now + settings.reconcile_interval;
+            }
+        }
+    } else {
+        committed = 0;
+    }
+
+    Ok(ClientIngestReport {
+        accepted: true,
+        committed_changes: committed,
+        revision: Some(final_rev),
+        watching: watched,
+        deferred: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_full_root(
+    index: &Index,
+    settings: &Settings,
+    shared: &Arc<Shared>,
+    writer: &mut RuntimeWriter,
+    watches: &mut Vec<RootWatch>,
+    watch_sender: &mpsc::SyncSender<(usize, Event)>,
+    events: &mpsc::Receiver<(usize, Event)>,
+    publish: &Publication,
+    raw_root: PathBuf,
+    mut entries: Vec<(crate::scan::Observation, Coverage)>,
+) -> Result<ClientIngestReport, String> {
+    if !raw_root.is_absolute()
+        || raw_root
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || entries.is_empty()
+    {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    }
+    let root = dunce::canonicalize(&raw_root)
+        .unwrap_or(raw_root)
+        .components()
+        .collect::<PathBuf>();
+    let Ok((live_root, live_issues)) = observe_file(&root) else {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    };
+    if !live_issues.is_empty() || live_root.kind != EntryKind::Directory {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    }
+
+    // Check if an existing indexed root already covers or equals this root.
+    {
+        let read = index.read().map_err(|error| error.to_string())?;
+        let existing_roots = read.roots().map_err(|error| error.to_string())?;
+        if let Some(existing) = existing_roots.iter().find(|candidate| {
+            dunce::simplified(candidate) == dunce::simplified(&root)
+                || dunce::simplified(&root).starts_with(dunce::simplified(candidate))
+        }) {
+            let rev = read
+                .root_revision(existing)
+                .map_err(|error| error.to_string())?;
+            if rev > Revision(0) {
+                let watching = shared
+                    .roots
+                    .lock()
+                    .unwrap()
+                    .get(existing)
+                    .is_some_and(|s| s.watch_complete);
+                return Ok(ClientIngestReport {
+                    accepted: true,
+                    committed_changes: 0,
+                    revision: Some(rev),
+                    watching,
+                    deferred: false,
+                });
+            }
+        }
+    }
+
+    // Race guard: do not collide with an already-active scan on this root.
+    if shared
+        .roots
+        .lock()
+        .unwrap()
+        .get(&root)
+        .is_some_and(|state| state.active || state.managed_initial_pending)
+    {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: true,
+        });
+    }
+
+    entries.sort_by_key(|(obs, _)| obs.path.components().count());
+    let Some((first_obs, _)) = entries.first() else {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    };
+    if dunce::simplified(&first_obs.path) != dunce::simplified(&root)
+        || first_obs.kind != EntryKind::Directory
+        || first_obs.object != live_root.object
+    {
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+        });
+    }
+    let scanned_root_mtime = first_obs.modified_at;
+
+    // Step 1: Register the root in Shared and attach a live RootWatch BEFORE committing
+    // so any concurrent FS mutation during commit is captured by the kernel watcher.
+    let now = Instant::now();
+    {
+        let mut states = shared.roots.lock().unwrap();
+        states.entry(root.clone()).or_insert_with(|| RootState {
+            configured: true,
+            seed_chain: Vec::new(),
+            pending: BTreeSet::new(),
+            initial_file_hints: BTreeMap::new(),
+            initial_hint_sequence: 0,
+            initial_hint_overflow: false,
+            initial_hint_gate: None,
+            initial_hint_backoff: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            ready_at: now,
+            reconcile_at: now + settings.reconcile_interval,
+            active: false,
+            active_path: None,
+            active_generation: None,
+            watch_complete: false,
+            last_completed: None,
+            queued_reconcile: None,
+            active_reconcile: None,
+            request_parent: None,
+            on_demand: false,
+            managed_initial_pending: false,
+            initial_retry_attempts: 0,
+            managed_change_gate: None,
+            managed_batch: BTreeSet::new(),
+        });
+    }
+    let watch_id = match watches.iter().position(|w| w.path == root) {
+        Some(id) => id,
+        None => {
+            watches.push(RootWatch::new(root.clone()));
+            watches.len() - 1
+        }
+    };
+    let use_mft = settings.ntfs_mft && crate::scan::ntfs::is_ntfs_path(&root);
+    watches[watch_id].check(
+        watch_sender,
+        watch_id,
+        shared,
+        settings.state_directory.as_deref(),
+        settings.index_file.as_deref(),
+        use_mft,
+    );
+
+    // Step 2: Commit all scanned entries in one ordered Update::changes transaction.
+    let changes: Vec<crate::index::Change> = entries
+        .into_iter()
+        .filter(|(obs, _)| {
+            obs.path.is_absolute()
+                && !obs
+                    .path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                && dunce::simplified(&obs.path).starts_with(dunce::simplified(&root))
+        })
+        .map(|(observation, coverage)| crate::index::Change::Put {
+            observation,
+            coverage,
+        })
+        .collect();
+    let count = changes.len();
+    let expected = index
+        .read()
+        .and_then(|r| r.root_revision(&root))
+        .map_err(|error| error.to_string())?;
+    submit(
+        writer,
+        Update::changes(root.clone(), expected, changes),
+        shared,
+        publish,
+        None,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let final_rev = index
+        .read()
+        .and_then(|r| r.root_revision(&root))
+        .map_err(|error| error.to_string())?;
+
+    // Step 3: Drain any watch events and verify root didn't change between scan & watch attach.
+    apply_events(index, events, watches, shared);
+    let post_unchanged = observe_file(&root).is_ok_and(|(post, post_issues)| {
+        post_issues.is_empty()
+            && post.kind == EntryKind::Directory
+            && post.object == live_root.object
+            && post.modified_at == scanned_root_mtime
+    });
+    let watching = {
+        let mut states = shared.roots.lock().unwrap();
+        if let Some(state) = states.get_mut(&root) {
+            let now = Instant::now();
+            state.last_completed = Some(SystemTime::now());
+            state.reconcile_at = now + settings.reconcile_interval;
+            if !post_unchanged {
+                state.enqueue(&root, root.clone(), now);
+            }
+            state.watch_complete
+        } else {
+            false
+        }
+    };
+
+    Ok(ClientIngestReport {
+        accepted: true,
+        committed_changes: if final_rev > expected { count } else { 0 },
+        revision: Some(final_rev),
+        watching,
+        deferred: false,
+    })
 }
 
 fn process_retirement(

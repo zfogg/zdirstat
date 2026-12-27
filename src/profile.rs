@@ -34,6 +34,10 @@ pub struct ProfileReport {
     pub total_entries: u64,
     pub apparent_bytes: Option<u64>,
     pub allocated_bytes: Option<u64>,
+    pub writeback_attempted: bool,
+    pub writeback_committed: bool,
+    pub writeback_entries: u64,
+    pub writeback_ms: f64,
 }
 
 struct State {
