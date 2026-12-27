@@ -100,6 +100,8 @@ fn major_file_categories_resolve_with_icon_and_english_name() {
         ("plugin.wasm", EntryIcon::Executable, "⚡"),
         ("libdemo.so", EntryIcon::Executable, "⚡"),
         ("state.sqlite3", EntryIcon::Database, "💾"),
+        ("schema.sql", EntryIcon::Database, "💾"),
+        ("MIGRATION.SQL", EntryIcon::Database, "💾"),
         ("events.parquet", EntryIcon::Database, "💾"),
         ("inter.woff2", EntryIcon::Font, "🔤"),
         ("mono.ttf", EntryIcon::Font, "🔤"),
@@ -347,6 +349,46 @@ fn unix_non_utf8_names_and_symlinks_are_handled_safely() {
     assert!(!resolved_link.probed);
 
     // Even if a caller passes EntryKind::File (TOCTOU symlink replacement), O_NOFOLLOW blocks probing.
+    let resolved_toctou =
+        resolve_entry(&link_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+    assert_eq!(resolved_toctou.icon, EntryIcon::File);
+    assert!(!resolved_toctou.probed);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_symlinks_are_never_followed_or_probed() {
+    use std::io;
+    use std::os::windows::fs::symlink_file;
+
+    let temp = tempfile::tempdir().unwrap();
+    let png_target = temp.path().join("raw_image_no_ext");
+    fs::write(&png_target, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+    let link_path = temp.path().join("symlink_to_png");
+    match symlink_file(&png_target, &link_path) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314) =>
+        {
+            eprintln!("symlink creation unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("could not create a file symlink: {error}"),
+    }
+
+    let resolved_link = resolve_entry(
+        &link_path,
+        EntryKind::Symlink,
+        ProbePolicy::ProbeUnknownLocal,
+    );
+    assert_eq!(resolved_link.icon, EntryIcon::Symlink);
+    assert_eq!(resolved_link.name, Some("Symbolic link"));
+    assert!(!resolved_link.probed);
+
+    // Even if a caller passes EntryKind::File (TOCTOU symlink replacement),
+    // symlink_metadata + FILE_FLAG_OPEN_REPARSE_POINT prevent following/probing.
     let resolved_toctou =
         resolve_entry(&link_path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
     assert_eq!(resolved_toctou.icon, EntryIcon::File);

@@ -13,6 +13,33 @@ use crate::snapshot::EntryKind;
 /// Maximum number of leading bytes read when probing a local unknown file.
 const PROBE_PREFIX_BYTES: usize = 8192;
 
+/// Maximum extension byte length lowercased on the stack without heap allocation.
+const STACK_EXT_LEN: usize = 32;
+
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(any(windows, test))]
+const WINDOWS_UNSAFE_PROBE_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+    | FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// Returns `true` when Windows file attributes mark a reparse point or cloud
+/// placeholder that must not be followed or hydrated during read-only probing.
+#[cfg(any(windows, test))]
+const fn windows_unsafe_probe_attributes(attributes: u32) -> bool {
+    (attributes & WINDOWS_UNSAFE_PROBE_ATTRIBUTES) != 0
+}
+
 /// Semantic icon category for filesystem entries across CLI and TUI views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EntryIcon {
@@ -598,8 +625,9 @@ pub fn resolve_entry(path: &Path, kind: EntryKind, policy: ProbePolicy) -> Resol
             && !ext_bytes.iter().all(u8::is_ascii_digit)
             && let Ok(ext_str) = std::str::from_utf8(ext_bytes)
         {
-            let ext_lower = ext_str.to_ascii_lowercase();
-            if let Some((canonical_ext, icon, name, mime)) = curated_extension(&ext_lower) {
+            let ext_lower = LowercaseExt::from_str(ext_str);
+            let ext_lower = ext_lower.as_str();
+            if let Some((canonical_ext, icon, name, mime)) = curated_extension(ext_lower) {
                 return ResolvedFileType {
                     icon,
                     name: Some(name),
@@ -609,7 +637,7 @@ pub fn resolve_entry(path: &Path, kind: EntryKind, policy: ProbePolicy) -> Resol
                 };
             }
 
-            if let Some(mime) = mime_guess2::from_ext(&ext_lower).first_raw() {
+            if let Some(mime) = mime_guess2::from_ext(ext_lower).first_raw() {
                 let icon = icon_for_mime(mime);
                 let ff = FileFormat::from_media_type(mime).first();
                 let resolved = ResolvedFileType {
@@ -642,6 +670,49 @@ pub fn resolve_entry(path: &Path, kind: EntryKind, policy: ProbePolicy) -> Resol
 fn single_extension_bytes(name_bytes: &[u8]) -> Option<&[u8]> {
     let dot = name_bytes.iter().rposition(|&b| b == b'.')?;
     (dot > 0 && dot + 1 < name_bytes.len()).then_some(&name_bytes[dot + 1..])
+}
+
+/// ASCII-lowercased extension avoiding heap allocation for lowercase inputs and
+/// uppercase extensions up to [`STACK_EXT_LEN`] bytes.
+enum LowercaseExt<'a> {
+    Borrowed(&'a str),
+    Stack {
+        buf: [u8; STACK_EXT_LEN],
+        len: usize,
+    },
+    Owned(String),
+}
+
+impl<'a> LowercaseExt<'a> {
+    fn from_str(ext: &'a str) -> Self {
+        if !ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Self::Borrowed(ext);
+        }
+        if ext.len() <= STACK_EXT_LEN {
+            let mut buf = [0u8; STACK_EXT_LEN];
+            for (dst, &src) in buf.iter_mut().zip(ext.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Stack {
+                buf,
+                len: ext.len(),
+            }
+        } else {
+            Self::Owned(ext.to_ascii_lowercase())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Stack { buf, len } => {
+                // `ext` was valid UTF-8 and ASCII lowercasing only transforms
+                // `b'A'..=b'Z'` to `b'a'..=b'z'`, preserving UTF-8 validity.
+                std::str::from_utf8(&buf[..*len]).expect("ASCII lowercasing preserves UTF-8")
+            }
+            Self::Owned(s) => s.as_str(),
+        }
+    }
 }
 
 fn curated_extension(
@@ -815,12 +886,6 @@ fn curated_extension(
         "vue" => ("vue", EntryIcon::Code, "Vue component", None),
         "svelte" => ("svelte", EntryIcon::Code, "Svelte component", None),
         "astro" => ("astro", EntryIcon::Code, "Astro component", None),
-        "sql" => (
-            "sql",
-            EntryIcon::Code,
-            "SQL script",
-            Some("application/sql"),
-        ),
         "graphql" => ("graphql", EntryIcon::Code, "GraphQL schema", None),
         "gql" => ("gql", EntryIcon::Code, "GraphQL query", None),
         "proto" => (
@@ -1625,6 +1690,12 @@ fn curated_extension(
         "pdb" => ("pdb", EntryIcon::Executable, "Program debug database", None),
 
         // Database
+        "sql" => (
+            "sql",
+            EntryIcon::Database,
+            "SQL script",
+            Some("application/sql"),
+        ),
         "db" => (
             "db",
             EntryIcon::Database,
@@ -2028,6 +2099,16 @@ fn icon_for_mime(mime: &str) -> EntryIcon {
 }
 
 fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || windows_unsafe_probe_attributes(meta.file_attributes()) {
+            return None;
+        }
+    }
+
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2035,11 +2116,26 @@ fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let mut file = options.open(path).ok()?;
-    // Guard against TOCTOU replacement with a directory, FIFO, socket, or device.
-    if !file.metadata().ok()?.is_file() {
+    let metadata = file.metadata().ok()?;
+    // Guard against TOCTOU replacement with a directory, FIFO, socket, device,
+    // or (on Windows) a reparse point or cloud-storage placeholder.
+    if !metadata.file_type().is_file() {
         return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        if windows_unsafe_probe_attributes(metadata.file_attributes()) {
+            return None;
+        }
     }
 
     let mut buf = [0u8; PROBE_PREFIX_BYTES];
@@ -2299,6 +2395,8 @@ mod tests {
             ("clip.mkv", EntryIcon::Video, Some("mkv")),
             ("module.wasm", EntryIcon::Executable, Some("wasm")),
             ("index.sqlite3", EntryIcon::Database, Some("sqlite3")),
+            ("schema.sql", EntryIcon::Database, Some("sql")),
+            ("MIGRATION.SQL", EntryIcon::Database, Some("sql")),
             ("data.parquet", EntryIcon::Database, Some("parquet")),
             ("sans.woff2", EntryIcon::Font, Some("woff2")),
             ("server.pem", EntryIcon::Key, Some("pem")),
@@ -2348,6 +2446,113 @@ mod tests {
         );
         assert_eq!(apng.mime, Some("image/apng"));
         assert_eq!(apng.name, Some("Animated Portable Network Graphics"));
+
+        // Verify `.sql` curated classification aligns with `icon_for_mime("application/sql")`.
+        let sql = resolve_entry(
+            Path::new("schema.sql"),
+            EntryKind::File,
+            ProbePolicy::NameOnly,
+        );
+        assert_eq!(sql.icon, EntryIcon::Database);
+        assert_eq!(sql.name, Some("SQL script"));
+        assert_eq!(sql.mime, Some("application/sql"));
+        assert_eq!(sql.extension, Some("sql"));
+        assert_eq!(icon_for_mime("application/sql"), sql.icon);
+    }
+
+    #[test]
+    fn lowercase_ext_avoids_heap_allocation_for_common_extensions() {
+        // Already-lowercase extensions borrow directly without copying or allocating.
+        let borrowed = LowercaseExt::from_str("sqlite3");
+        assert!(matches!(borrowed, LowercaseExt::Borrowed("sqlite3")));
+        assert_eq!(borrowed.as_str(), "sqlite3");
+
+        // Mixed-case extensions up to 32 bytes use the stack buffer.
+        let short_upper = LowercaseExt::from_str("SqLiTe3");
+        assert!(matches!(short_upper, LowercaseExt::Stack { len: 7, .. }));
+        assert_eq!(short_upper.as_str(), "sqlite3");
+
+        // Multi-byte UTF-8 mixed with uppercase ASCII stays valid UTF-8 on the stack.
+        let utf8_upper = LowercaseExt::from_str("AéB");
+        assert!(matches!(utf8_upper, LowercaseExt::Stack { len: 4, .. }));
+        assert_eq!(utf8_upper.as_str(), "aéb");
+
+        // Exact 32-byte boundary uses the stack buffer.
+        let exact_32 = "A".repeat(STACK_EXT_LEN);
+        let stacked_32 = LowercaseExt::from_str(&exact_32);
+        assert!(matches!(
+            stacked_32,
+            LowercaseExt::Stack {
+                len: STACK_EXT_LEN,
+                ..
+            }
+        ));
+        assert_eq!(stacked_32.as_str(), "a".repeat(STACK_EXT_LEN));
+
+        // Uppercase extensions longer than 32 bytes fall back to heap allocation.
+        let over_32 = "A".repeat(STACK_EXT_LEN + 1);
+        let owned_33 = LowercaseExt::from_str(&over_32);
+        assert!(matches!(owned_33, LowercaseExt::Owned(_)));
+        assert_eq!(owned_33.as_str(), "a".repeat(STACK_EXT_LEN + 1));
+
+        // Long already-lowercase extensions still borrow without allocating.
+        let lower_over_32 = "a".repeat(STACK_EXT_LEN + 5);
+        let borrowed_long = LowercaseExt::from_str(&lower_over_32);
+        assert!(matches!(borrowed_long, LowercaseExt::Borrowed(_)));
+        assert_eq!(borrowed_long.as_str(), lower_over_32);
+    }
+
+    #[test]
+    fn windows_unsafe_probe_attributes_flags_reparse_and_cloud_placeholders() {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0000_0200;
+        const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
+        const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
+        const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
+        const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+        const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
+
+        assert_eq!(
+            WINDOWS_UNSAFE_PROBE_ATTRIBUTES,
+            0x0000_0400 | 0x0000_1000 | 0x0004_0000 | 0x0040_0000
+        );
+        assert!(!windows_unsafe_probe_attributes(0));
+
+        let safe_combo = FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_NORMAL
+            | FILE_ATTRIBUTE_SPARSE_FILE
+            | FILE_ATTRIBUTE_COMPRESSED
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+            | FILE_ATTRIBUTE_ENCRYPTED
+            | FILE_ATTRIBUTE_PINNED
+            | FILE_ATTRIBUTE_UNPINNED;
+        assert!(!windows_unsafe_probe_attributes(safe_combo));
+        assert!(!windows_unsafe_probe_attributes(
+            !WINDOWS_UNSAFE_PROBE_ATTRIBUTES
+        ));
+
+        for unsafe_flag in [
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            assert!(
+                windows_unsafe_probe_attributes(unsafe_flag),
+                "flag 0x{unsafe_flag:08x} must be rejected"
+            );
+            assert!(
+                windows_unsafe_probe_attributes(safe_combo | unsafe_flag),
+                "safe_combo | 0x{unsafe_flag:08x} must be rejected"
+            );
+        }
     }
 
     #[test]
