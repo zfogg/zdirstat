@@ -18,20 +18,20 @@ pub use treemap::{
     StagedTreeLimits, TileDetails, Treemap,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct GroupId {
     pub parent: EntryId,
     /// First member in the layout's stable sibling ordering.
     pub anchor: EntryId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TileId {
     Entry(EntryId),
     Group(GroupId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgeBand {
     Recent,
     Middle,
@@ -39,16 +39,17 @@ pub enum AgeBand {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TileAge {
     pub band: AgeBand,
     pub source: AgeSource,
     /// Usable timestamp selected by the layout age source.
+    #[serde(with = "crate::api::codec::optional_time")]
     pub timestamp: Option<SystemTime>,
     pub coverage: Coverage,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StyleRole {
     Canvas,
     Panel,
@@ -64,7 +65,7 @@ pub enum StyleRole {
 }
 
 /// Finite, ordered edges in physical layout units, measured from the top left.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutRect {
     pub left: f64,
     pub top: f64,
@@ -72,7 +73,7 @@ pub struct LayoutRect {
     pub bottom: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tile {
     pub id: TileId,
     pub weight: Bytes,
@@ -85,7 +86,7 @@ pub struct Tile {
     pub member_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Layout {
     pub root: EntryId,
     pub metric: ByteMetric,

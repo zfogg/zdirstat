@@ -4115,6 +4115,7 @@ mod paged_host_races {
                 completed_scan: None,
                 subtree_scans: Vec::new(),
             }),
+            sync: None,
         };
         let (release, gate) = watch::channel(false);
         let latest = Arc::new(AtomicU64::new(1));

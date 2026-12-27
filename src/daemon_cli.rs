@@ -370,6 +370,16 @@ impl Refresh for ManagedRefresh {
     fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
         self.0.reconcile_after_mutation(root, completion)
     }
+
+    fn scope_sync(&self, root: &Path, scope: &Path) -> Option<api::SnapshotSync> {
+        let state = self.0.scope_sync_state(root, scope)?;
+        Some(api::SnapshotSync {
+            fresh: state.fresh,
+            watched: state.watched,
+            dirty_paths: state.dirty_paths,
+            incomplete_dirs: Vec::new(),
+        })
+    }
 }
 
 /// Advertise configured roots while walk roots are admitted independently
@@ -431,6 +441,24 @@ impl Refresh for ClassifiedRefresh {
     fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
         self.walk_root(root)
             .is_some_and(|root| self.walk.reconcile(&root, completion))
+    }
+    fn scope_sync(&self, root: &Path, scope: &Path) -> Option<api::SnapshotSync> {
+        let walk_root = self.walk_root(root)?;
+        let mapped_scope = if dunce::simplified(scope) == dunce::simplified(root) {
+            walk_root.clone()
+        } else {
+            let relative = dunce::simplified(scope)
+                .strip_prefix(dunce::simplified(root))
+                .ok()?;
+            if relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            walk_root.join(relative)
+        };
+        self.walk.scope_sync(&walk_root, &mapped_scope)
     }
 }
 
@@ -1681,7 +1709,9 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
-    let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
+    let ntfs_mft = matches
+        .get_one::<String>("scan-method")
+        .map(|v| v != "walk");
     let database_size_max = matches.get_one::<u64>("database-size-max").copied();
     #[cfg(windows)]
     let managed_user = scope == "user"

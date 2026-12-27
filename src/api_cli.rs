@@ -168,7 +168,7 @@ pub(super) fn server(
             if runs_indexer
                 && matches
                     .get_one::<String>("scan-method")
-                    .is_some_and(|v| v == "mft")
+                    .is_none_or(|v| v != "walk")
             {
                 crate::local_input::expand_home(root).ok().and_then(|root| {
                     api::direct::supervisor::SelectedDirectRoot::capture(&root).ok()
@@ -238,7 +238,7 @@ pub(super) fn server(
     let wants_direct = runs_indexer
         && matches
             .get_one::<String>("scan-method")
-            .is_some_and(|v| v == "mft")
+            .is_none_or(|v| v != "walk")
         && cfg!(any(windows, target_os = "linux", target_os = "macos"));
     let internal_paths = if runs_indexer {
         Some(
@@ -580,6 +580,242 @@ fn status_is_live(client: &Client) -> bool {
     })
 }
 
+pub(super) enum CachedViewResult {
+    /// O(1) fresh directory layout ready to paint directly without materializing N entries.
+    Paged {
+        projection: zdirstat::map::PagedTreeLayout,
+        issues: Vec<zdirstat::snapshot::ScanIssue>,
+        metrics: zdirstat::map::TerminalMetrics,
+        clip: zdirstat::map::CellRect,
+        catch_up: Option<CatchUp>,
+    },
+    /// O(1) fresh single-file snapshot (or live 1-stat refresh if modified in-flight).
+    Snapshot {
+        snapshot: Snapshot,
+        catch_up: Option<CatchUp>,
+    },
+    /// Server DB is unindexed and not configured for this local path; caller should fall back to local scan.
+    LocalFallback,
+    /// Needs full delta/refresh via `api_cli::open`.
+    NeedsOpen,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_cached_view(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+    treemap: zdirstat::map::Treemap,
+    bounds: zdirstat::map::LayoutRect,
+    metrics: zdirstat::map::TerminalMetrics,
+    clip: zdirstat::map::CellRect,
+    metric: zdirstat::snapshot::ByteMetric,
+    age_source: zdirstat::map::AgeSource,
+) -> Result<CachedViewResult, FrameError> {
+    let client = client(config, args)?;
+    let path = crate::local_input::expand_home(requested)?;
+    let mut target = std::path::absolute(&path)?;
+    let canonical = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let runtime = runtime()?;
+
+    let fetch_started = std::time::Instant::now();
+    let make_req = |p: &Path| api::CachedViewRequest {
+        path: p.to_path_buf(),
+        metric,
+        age_source,
+        bounds,
+        min_width: treemap.min_width(),
+        min_height: treemap.min_height(),
+    };
+    let response = runtime.block_on(async {
+        let first = client.cached_view(&make_req(&target)).await;
+        match first {
+            Ok(resp)
+                if matches!(
+                    resp.outcome,
+                    api::CachedViewOutcome::Unindexed { configured: false }
+                ) && canonical != target =>
+            {
+                target = canonical.clone();
+                client.cached_view(&make_req(&target)).await
+            }
+            other => other,
+        }
+    });
+    let server_fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
+    let response = match response {
+        Ok(response) => response,
+        Err(api::Error::Response { status: 404, .. }) => return Ok(CachedViewResult::NeedsOpen),
+        Err(error) => return Err(connect_error(&client, error).into()),
+    };
+
+    match response.outcome {
+        api::CachedViewOutcome::FreshFile {
+            entry,
+            reference_at,
+            sync,
+        } => {
+            if client.is_loopback() {
+                let reconcile_started = std::time::Instant::now();
+                let live_result = zdirstat::scan::reconcile::observe_single_path(&entry.path);
+                let reconcile_ms = reconcile_started.elapsed().as_secs_f64() * 1000.0;
+                match live_result {
+                    Ok((live, issues)) if issues.is_empty() => {
+                        let unchanged = live.kind == entry.kind
+                            && live.object == entry.object
+                            && live.modified_at == entry.modified_at
+                            && live.bytes == entry.observed_bytes;
+                        if unchanged {
+                            let snapshot = zdirstat::scan::reconcile::single_entry_snapshot(
+                                entry,
+                                reference_at,
+                            )?;
+                            zdirstat::profile::update(|p| {
+                                p.mode = "server_o1_file".into();
+                                p.scan_method = "indexed".into();
+                                p.db_hit = true;
+                                p.o1_fast_path = true;
+                                p.server_fetch_ms = server_fetch_ms;
+                                p.server_entries_transferred = 1;
+                                p.reconcile_ms = reconcile_ms;
+                                p.dirs_stat = 0;
+                                p.dirs_skipped = 0;
+                                p.dirs_enumerated = 0;
+                                p.files_stat = 1;
+                                p.files_reused = 1;
+                                p.total_entries = 1;
+                            });
+                            return Ok(CachedViewResult::Snapshot {
+                                snapshot,
+                                catch_up: None,
+                            });
+                        }
+                        if live.kind != zdirstat::snapshot::EntryKind::Directory {
+                            let snapshot =
+                                zdirstat::scan::reconcile::single_file_snapshot(&entry.path)?;
+                            zdirstat::profile::update(|p| {
+                                p.mode = "server_o1_file_inflight_refresh".into();
+                                p.scan_method = "indexed".into();
+                                p.db_hit = true;
+                                p.o1_fast_path = false;
+                                p.server_fetch_ms = server_fetch_ms;
+                                p.server_entries_transferred = 1;
+                                p.reconcile_ms = reconcile_ms;
+                                p.dirs_stat = 0;
+                                p.dirs_skipped = 0;
+                                p.dirs_enumerated = 0;
+                                p.files_stat = 1;
+                                p.files_reused = 0;
+                                p.entries_updated = 1;
+                                p.total_entries = 1;
+                            });
+                            let catch_up = sync
+                                .watched
+                                .then(|| start_catch_up(client, target))
+                                .flatten();
+                            return Ok(CachedViewResult::Snapshot { snapshot, catch_up });
+                        }
+                        return Ok(CachedViewResult::NeedsOpen);
+                    }
+                    _ => return Ok(CachedViewResult::NeedsOpen),
+                }
+            }
+            let snapshot = zdirstat::scan::reconcile::single_entry_snapshot(entry, reference_at)?;
+            zdirstat::profile::update(|p| {
+                p.mode = "server_o1_file".into();
+                p.scan_method = "indexed".into();
+                p.db_hit = true;
+                p.o1_fast_path = true;
+                p.server_fetch_ms = server_fetch_ms;
+                p.server_entries_transferred = 1;
+                p.files_reused = 1;
+                p.total_entries = 1;
+            });
+            Ok(CachedViewResult::Snapshot {
+                snapshot,
+                catch_up: None,
+            })
+        }
+        api::CachedViewOutcome::FreshDirectory {
+            layout,
+            entries,
+            reference_at,
+            unknown_count,
+            issues,
+            sync: _,
+        } => {
+            let entries_transferred = entries.len() as u64;
+            let entries_map: std::collections::HashMap<_, _> = entries
+                .into_iter()
+                .map(|entry| (entry.entry.id, entry))
+                .collect();
+            let Some(root_entry) = entries_map.get(&layout.root) else {
+                return Ok(CachedViewResult::NeedsOpen);
+            };
+            let mut reconcile_ms = 0.0;
+            let mut dirs_stat = 0u64;
+            if client.is_loopback() {
+                let reconcile_started = std::time::Instant::now();
+                let observed =
+                    zdirstat::scan::reconcile::observe_single_path(&root_entry.entry.path);
+                reconcile_ms = reconcile_started.elapsed().as_secs_f64() * 1000.0;
+                dirs_stat = 1;
+                match observed {
+                    Ok((live, obs_issues))
+                        if obs_issues.is_empty()
+                            && live.kind == zdirstat::snapshot::EntryKind::Directory
+                            && live.object == root_entry.entry.object
+                            && live.modified_at == root_entry.entry.modified_at => {}
+                    _ => {
+                        // In-flight root directory mutation detected; reconcile accurately!
+                        return Ok(CachedViewResult::NeedsOpen);
+                    }
+                }
+            }
+            let files_reused = root_entry.entry.descendants.files;
+            zdirstat::profile::record_entry_totals(&root_entry.entry);
+            zdirstat::profile::update(|p| {
+                p.mode = "server_o1_dir".into();
+                p.scan_method = "indexed".into();
+                p.db_hit = true;
+                p.o1_fast_path = true;
+                p.server_fetch_ms = server_fetch_ms;
+                p.server_entries_transferred = entries_transferred;
+                p.reconcile_ms = reconcile_ms;
+                p.dirs_stat = dirs_stat;
+                p.dirs_skipped = 1;
+                p.dirs_enumerated = 0;
+                p.files_stat = 0;
+                p.files_reused = files_reused;
+            });
+            let projection = zdirstat::map::PagedTreeLayout {
+                layout,
+                entries: entries_map,
+                reference_at,
+                unknown_count: unknown_count.map(|count| count as usize),
+            };
+            Ok(CachedViewResult::Paged {
+                projection,
+                issues,
+                metrics,
+                clip,
+                catch_up: None,
+            })
+        }
+        api::CachedViewOutcome::NeedsDelta { .. } => Ok(CachedViewResult::NeedsOpen),
+        api::CachedViewOutcome::Unindexed { configured } => {
+            if !configured && client.is_loopback() {
+                zdirstat::profile::update(|p| {
+                    p.server_fetch_ms = server_fetch_ms;
+                });
+                Ok(CachedViewResult::LocalFallback)
+            } else {
+                Ok(CachedViewResult::NeedsOpen)
+            }
+        }
+    }
+}
+
 pub(super) fn open(
     config: &Config,
     args: &ArgMatches,
@@ -614,6 +850,24 @@ pub(super) fn open(
             .map(|snapshot| (snapshot, None))
             .map_err(|error| existing_direct_error(&client, error));
     }
+    if client.is_loopback() && target_is_regular_file(&root, &canonical) {
+        let local_started = std::time::Instant::now();
+        let path = if root.is_file() { &root } else { &canonical };
+        let snapshot = zdirstat::scan::reconcile::single_file_snapshot(path)?;
+        let local_ms = local_started.elapsed().as_secs_f64() * 1000.0;
+        zdirstat::profile::update(|p| {
+            p.mode = "local_file_fallback".into();
+            p.scan_method = "walk".into();
+            p.db_hit = false;
+            p.o1_fast_path = false;
+            p.local_scan_ms = local_ms;
+            p.files_stat = 1;
+            p.files_reused = 0;
+            p.total_entries = 1;
+        });
+        return Ok((snapshot, None));
+    }
+    let fetch_started = std::time::Instant::now();
     let cached = runtime
         .block_on(async {
             match client.snapshot_with_progress(&root, &download).await {
@@ -627,17 +881,78 @@ pub(super) fn open(
             }
         })
         .map_err(|error| connect_error(&client, error))?;
+    let server_fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
     if let Some(snapshot) = cached.snapshot {
         let snapshot = snapshot.into_snapshot()?;
-        let catch_up = match CatchUp::start(client, root) {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                crate::process_log::diagnostic(format_args!(
-                    "zdirstat cannot start indexed catch-up: {error}"
-                ));
-                None
+        let server_entries_transferred = snapshot.entries().len() as u64;
+        if client.is_loopback()
+            && let Some(sync) = cached.sync.as_ref()
+            && zdirstat::scan::reconcile::can_reconcile_locally(&snapshot)
+        {
+            let hints = zdirstat::scan::reconcile::ReconcileHints {
+                fresh: sync.fresh,
+                watched: sync.watched,
+                dirty_paths: &sync.dirty_paths,
+                incomplete_dirs: &sync.incomplete_dirs,
+            };
+            let prefer_mft = crate::resolve_scan_method_mft(args, &root);
+            let reconcile_started = std::time::Instant::now();
+            let reconciled =
+                zdirstat::scan::reconcile::reconcile_snapshot(snapshot, &hints, prefer_mft);
+            let reconcile_ms = reconcile_started.elapsed().as_secs_f64() * 1000.0;
+            match reconciled {
+                Ok(reconciled) => {
+                    let stats = &reconciled.stats;
+                    zdirstat::profile::update(|p| {
+                        p.mode = if stats.zero_walk_fresh {
+                            "server_fresh_snapshot".into()
+                        } else {
+                            "server_delta_reconcile".into()
+                        };
+                        p.scan_method = if prefer_mft && !stats.zero_walk_fresh {
+                            "mft".into()
+                        } else {
+                            "indexed".into()
+                        };
+                        p.db_hit = true;
+                        p.o1_fast_path = false;
+                        p.server_fetch_ms += server_fetch_ms;
+                        p.server_entries_transferred = server_entries_transferred;
+                        p.reconcile_ms = reconcile_ms;
+                        p.dirs_stat = stats.dirs_checked;
+                        p.dirs_skipped = stats.dirs_skipped;
+                        p.dirs_enumerated = stats.dirs_enumerated;
+                        p.files_stat = stats.files_checked;
+                        p.files_reused = stats.files_reused;
+                        p.entries_added = stats.entries_added;
+                        p.entries_updated = stats.entries_updated;
+                        p.entries_removed = stats.entries_removed;
+                    });
+                    let catch_up = if reconciled.stats.zero_walk_fresh {
+                        None
+                    } else {
+                        start_catch_up(client, root)
+                    };
+                    return Ok((reconciled.snapshot, catch_up));
+                }
+                Err(error) => {
+                    crate::process_log::diagnostic(format_args!(
+                        "zdirstat local index reconciliation failed for {root:?}: {error}"
+                    ));
+                    return Err(error.into());
+                }
             }
-        };
+        }
+        zdirstat::profile::update(|p| {
+            p.mode = "server_snapshot".into();
+            p.scan_method = "indexed".into();
+            p.db_hit = true;
+            p.o1_fast_path = false;
+            p.server_fetch_ms += server_fetch_ms;
+            p.server_entries_transferred = server_entries_transferred;
+            p.files_reused = snapshot.root().descendants.files;
+        });
+        let catch_up = start_catch_up(client, root);
         return Ok((snapshot, catch_up));
     }
 
@@ -678,6 +993,22 @@ pub(super) fn open(
         .await
     })?;
     Ok((snapshot, None))
+}
+
+fn target_is_regular_file(root: &Path, canonical: &Path) -> bool {
+    root.is_file() || canonical.is_file()
+}
+
+fn start_catch_up(client: Client, root: PathBuf) -> Option<CatchUp> {
+    match CatchUp::start(client, root) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            crate::process_log::diagnostic(format_args!(
+                "zdirstat cannot start indexed catch-up: {error}"
+            ));
+            None
+        }
+    }
 }
 
 pub(super) struct CatchUp {
@@ -1050,11 +1381,11 @@ pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
 /// scope, and use a local MFT reader only when MFT mode was selected and the
 /// default database has no matching scope. Database errors remain errors.
 pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool, FrameError> {
-    if args.get_one::<PathBuf>("index-file").is_some()
-        || !args
-            .get_one::<String>("scan-method")
-            .is_some_and(|method| method == "mft")
-    {
+    if args.get_one::<PathBuf>("index-file").is_some() {
+        return Ok(false);
+    }
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    if !crate::resolve_scan_method_mft(args, &root) {
         return Ok(false);
     }
     let database = local_database(args)?;
@@ -1067,7 +1398,6 @@ pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool,
     }
     let read = Index::read_existing(&database)
         .map_err(|error| format!("cannot read local index {database:?}: {error}"))?;
-    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
     for source in read.roots()? {
         for candidate in [&root, &canonical] {
@@ -1105,9 +1435,7 @@ pub(super) fn open_local_refreshed(
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
     let mut progress = crate::local_input::ScanProgress::new(true, unicode);
-    let ntfs_mft = args
-        .get_one::<String>("scan-method")
-        .is_some_and(|value| value == "mft");
+    let ntfs_mft = crate::resolve_scan_method_mft(args, &root);
     let update = index.scan_with_method(&root, ntfs_mft, |event| {
         progress.observe(&event);
         std::ops::ControlFlow::Continue(())
@@ -1552,6 +1880,7 @@ mod tests {
                     Json(SnapshotResponse {
                         watermark: Revision(0),
                         snapshot: None,
+                        sync: None,
                     })
                 }),
             )
@@ -1640,6 +1969,7 @@ mod tests {
                     Json(SnapshotResponse {
                         watermark: Revision(0),
                         snapshot: None,
+                        sync: None,
                     })
                 }),
             )
@@ -1708,6 +2038,7 @@ mod tests {
                     Json(SnapshotResponse {
                         watermark: Revision(0),
                         snapshot: None,
+                        sync: None,
                     })
                 }),
             )
@@ -1762,6 +2093,7 @@ mod tests {
                     let body = serde_json::to_vec(&SnapshotResponse {
                         watermark: Revision(0),
                         snapshot: None,
+                        sync: None,
                     })
                     .unwrap();
                     let stream =

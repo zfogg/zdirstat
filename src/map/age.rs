@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime};
 use super::{AgeBand, TileAge, treemap::amount};
 use crate::snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgeSource {
     #[default]
     Modification,

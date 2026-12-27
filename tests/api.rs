@@ -348,6 +348,7 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
             completed_scan: None,
             subtree_scans: vec![],
         }),
+        sync: None,
     };
     let release = Arc::new(Notify::new());
     let refresh_arrived = Arc::new(Notify::new());
@@ -4551,6 +4552,7 @@ async fn explicit_server_indexed_reads_snapshot_and_requests_catch_up() {
             completed_scan: None,
             subtree_scans: vec![],
         }),
+        sync: None,
     };
     let unexpected = Arc::new(AtomicUsize::new(0));
     let routes = Router::new()
@@ -5009,6 +5011,7 @@ async fn automatic_index_detection_uses_service_but_explicit_false_never_probes(
             completed_scan: None,
             subtree_scans: vec![],
         }),
+        sync: None,
     };
     let status = Status {
         pid: 1,
@@ -5470,4 +5473,205 @@ async fn root_query_and_index_report_stay_valid_across_other_root_commits_and_re
     assert_eq!(fresh_report.watermark, Revision(4));
 
     server.abort();
+}
+
+async fn wait_for_fresh_snapshot(client: &Client, root: &Path) -> SnapshotResponse {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let response = client.snapshot(root).await.unwrap();
+            let complete = response.snapshot.as_ref().is_some_and(|data| {
+                data.entries
+                    .iter()
+                    .find(|entry| entry.id == data.root)
+                    .is_some_and(|entry| {
+                        entry.coverage == zdirstat::snapshot::Coverage::Complete && !entry.stale
+                    })
+            });
+            let fresh = response.sync.as_ref().is_some_and(|sync| {
+                sync.fresh
+                    && sync.watched
+                    && sync.dirty_paths.is_empty()
+                    && sync.incomplete_dirs.is_empty()
+            });
+            if complete && fresh {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("snapshot did not reach fresh complete state")
+}
+
+#[tokio::test]
+async fn indexed_snapshot_reports_fresh_sync_and_cli_reconciles_uncommitted_local_delta() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let root = dir.join("tree");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::create_dir_all(root.join("c")).unwrap();
+    fs::write(root.join("a").join("keep.txt"), vec![b'a'; 10]).unwrap();
+    fs::write(root.join("b").join("drop.txt"), vec![b'b'; 25]).unwrap();
+    fs::write(root.join("c").join("stay.txt"), vec![b'c'; 40]).unwrap();
+    let root = dunce::canonicalize(&root).unwrap();
+    let data_dir = dir.join("data");
+
+    let (server, endpoint) = Server::start(
+        binary(dir)
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let fresh = wait_for_fresh_snapshot(&client, &root).await;
+    assert_eq!(
+        fresh.sync,
+        Some(zdirstat::api::SnapshotSync {
+            fresh: true,
+            watched: true,
+            dirty_paths: Vec::new(),
+            incomplete_dirs: Vec::new(),
+        })
+    );
+
+    let initial_map = binary(dir)
+        .args([
+            "--server",
+            &endpoint,
+            "--indexed=true",
+            "--metric",
+            "apparent",
+            "--color",
+            "never",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        initial_map.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial_map.stderr)
+    );
+    let initial_stdout = String::from_utf8_lossy(&initial_map.stdout);
+    assert!(
+        initial_stdout.contains("Apparent: 75 B"),
+        "{initial_stdout}"
+    );
+
+    // Stop the indexing server and serve the committed index read-only (no active watcher).
+    drop(server);
+    let (_ro_server, ro_endpoint) = Server::start(
+        binary(dir)
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(&data_dir),
+    );
+    let ro_client = Client::new(&ro_endpoint, None, None).unwrap();
+    let ro_snapshot = ro_client.snapshot(&root).await.unwrap();
+    assert!(ro_snapshot.snapshot.is_some());
+    let ro_sync = ro_snapshot
+        .sync
+        .expect("read-only snapshot includes sync metadata");
+    assert!(!ro_sync.fresh);
+    assert!(!ro_sync.watched);
+
+    // Ensure directory mtimes advance past coarse filesystem timer ticks.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fs::write(root.join("a").join("added.txt"), vec![b'x'; 100]).unwrap();
+    fs::remove_file(root.join("b").join("drop.txt")).unwrap();
+
+    let updated_map = binary(dir)
+        .args([
+            "--server",
+            &ro_endpoint,
+            "--indexed=true",
+            "--metric",
+            "apparent",
+            "--color",
+            "never",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        updated_map.status.success(),
+        "{}",
+        String::from_utf8_lossy(&updated_map.stderr)
+    );
+    let updated_stdout = String::from_utf8_lossy(&updated_map.stdout);
+    assert!(
+        updated_stdout.contains("Apparent: 150 B"),
+        "{updated_stdout}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_snapshot_populates_sync_metadata_for_subdirectory() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let root = dir.join("tree");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("file.txt"), b"hello").unwrap();
+    let root = dunce::canonicalize(&root).unwrap();
+    let sub = root.join("sub");
+    let data_dir = dir.join("data");
+
+    let (server, endpoint) = Server::start(
+        binary(dir)
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    wait_for_fresh_snapshot(&client, &root).await;
+
+    let scoped = client.scoped_snapshot(&root, &sub).await.unwrap();
+    assert!(scoped.snapshot.is_some());
+    assert_eq!(
+        scoped.sync,
+        Some(zdirstat::api::SnapshotSync {
+            fresh: true,
+            watched: true,
+            dirty_paths: Vec::new(),
+            incomplete_dirs: Vec::new(),
+        })
+    );
+
+    drop(server);
+    let (_ro_server, ro_endpoint) = Server::start(
+        binary(dir)
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(&data_dir),
+    );
+    let ro_client = Client::new(&ro_endpoint, None, None).unwrap();
+    let ro_scoped = ro_client.scoped_snapshot(&root, &sub).await.unwrap();
+    assert!(ro_scoped.snapshot.is_some());
+    assert_eq!(
+        ro_scoped.sync,
+        Some(zdirstat::api::SnapshotSync {
+            fresh: false,
+            watched: false,
+            dirty_paths: Vec::new(),
+            incomplete_dirs: Vec::new(),
+        })
+    );
 }

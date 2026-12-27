@@ -41,21 +41,32 @@ mod process_log;
 mod query_cli;
 mod service_cli;
 
-fn default_scan_method(windows: bool) -> &'static str {
-    if windows { "mft" } else { "walk" }
-}
-
 fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
         .long("scan-method")
         .value_name("METHOD")
         .action(ArgAction::Set)
-        .value_parser(PossibleValuesParser::new(["walk", "mft"]))
-        .help("Scan by filesystem walk or NTFS MFT");
+        .value_parser(PossibleValuesParser::new(["auto", "walk", "mft"]))
+        .help("Scan by filesystem walk or NTFS MFT (auto uses MFT on NTFS filesystems)");
     if default {
-        arg.default_value(default_scan_method(cfg!(windows)))
+        arg.default_value("auto")
     } else {
         arg
+    }
+}
+
+pub(crate) fn resolve_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
+    match options.get_one::<String>("scan-method").map(String::as_str) {
+        Some("mft") => true,
+        Some("walk") => false,
+        _ => zdirstat::scan::ntfs::is_ntfs_path(path),
+    }
+}
+
+fn resolve_requested_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
+    match local_input::expand_home(path) {
+        Ok(expanded) => resolve_scan_method_mft(options, &expanded),
+        Err(_) => resolve_scan_method_mft(options, path),
     }
 }
 
@@ -374,7 +385,13 @@ fn render(
     let format = output.format();
     let attributes = [KeyValue::new("output.format", format)];
     let operation = telemetry::operation_with_attributes("render.output", &attributes);
+    let started_render = Instant::now();
     let result = render_inner(snapshot, output, metric, age_source, glyphs, appearance);
+    let render_ms = started_render.elapsed().as_secs_f64() * 1000.0;
+    zdirstat::profile::record_snapshot_totals(snapshot);
+    zdirstat::profile::update(|p| {
+        p.render_ms = render_ms;
+    });
     if let Ok(Some(bytes)) = &result
         && telemetry::enabled()
     {
@@ -502,6 +519,7 @@ fn render_local_index_streamed(
         return Err("output path refers to the index database".into());
     }
     let cancelled = || LoadingSource::is_cancelled(progress.as_ref());
+    let fetch_started = Instant::now();
     let (read, root, entry) = source.open_pinned(&cancelled)?;
     let issues = read.scoped_scan_issues(&root, &entry.entry.path, &cancelled)?;
     let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
@@ -541,6 +559,19 @@ fn render_local_index_streamed(
             &cancelled,
             progress.as_ref(),
         )?;
+    let fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
+    zdirstat::profile::record_entry_totals(&entry.entry);
+    let transferred = projection.entries.len() as u64;
+    let files_reused = entry.entry.descendants.files;
+    zdirstat::profile::update(|p| {
+        p.mode = "local_index_o1".into();
+        p.scan_method = "indexed".into();
+        p.db_hit = true;
+        p.o1_fast_path = true;
+        p.server_fetch_ms = fetch_ms;
+        p.server_entries_transferred = transferred;
+        p.files_reused = files_reused;
+    });
     progress.finish();
     drop(animation);
     if entry.entry.coverage != Coverage::Complete {
@@ -815,13 +846,14 @@ fn render_paged_map(
     metrics: TerminalMetrics,
     clip: CellRect,
 ) -> Result<(), FrameError> {
+    let started_render = Instant::now();
     let frame = TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
     let text = TerminalText { glyphs };
-    match output {
+    let result: Result<(), FrameError> = match output {
         Output::Text(path) => {
             let content = text.render(&projection, &projection.layout, &frame, clip, metric);
             write_text_file(path, &content)
-                .map_err(|error| format!("write text {path:?}: {error}"))?;
+                .map_err(|error| format!("write text {path:?}: {error}").into())
         }
         Output::Stdout => {
             let stdout = io::stdout();
@@ -846,18 +878,23 @@ fn render_paged_map(
                 .write_all(content.as_bytes())
                 .and_then(|()| stream.flush())
             {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-                Err(error) => return Err(format!("write stdout: {error}").into()),
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                Err(error) => Err(format!("write stdout: {error}").into()),
             }
         }
         Output::Png(path, options) => {
             write_png_file(path, &projection, &projection.layout, options, |role| {
                 png_style(appearance, role)
-            })?;
+            })
+            .map_err(Into::into)
         }
-    }
-    Ok(())
+    };
+    let render_ms = started_render.elapsed().as_secs_f64() * 1000.0;
+    zdirstat::profile::update(|p| {
+        p.render_ms = render_ms;
+    });
+    result
 }
 
 fn png_style(appearance: Appearance, role: StyleRole) -> PngStyle {
@@ -1080,6 +1117,7 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
+    zdirstat::profile::init();
     process_log::initialize(mode);
     process_log::record(&format!("started: {route}"));
     let runtime = telemetry::initialize(mode, &Environment::capture());
@@ -1118,6 +1156,7 @@ fn launch(
     } else {
         "completed: failure"
     });
+    zdirstat::profile::write_if_enabled();
     exit
 }
 
@@ -1248,9 +1287,7 @@ fn dispatch(
             for path in roots {
                 let snapshot = local_input::open_with_ntfs_and_glyphs(
                     path,
-                    options
-                        .get_one::<String>("scan-method")
-                        .is_some_and(|v| v == "mft"),
+                    resolve_requested_scan_method_mft(options, path),
                     glyphs == Glyphs::Utf8,
                 )?;
                 report_scan(&snapshot, appearance);
@@ -1328,7 +1365,9 @@ fn dispatch(
         options.get_one::<PathBuf>("index-file").is_some(),
         options.get_flag("refresh-index"),
         || {
-            if options.get_flag("refresh-index") || root.is_file() {
+            if options.get_flag("refresh-index")
+                || (root.is_file() && explicit_indexed != Some(true))
+            {
                 return false;
             }
             config_cli::startup(options)
@@ -1447,13 +1486,12 @@ fn dispatch(
             let database = (mode != ScanMode::LocalScan)
                 .then(|| api_cli::local_database(options))
                 .transpose()?;
+            let ntfs_mft = resolve_scan_method_mft(options, &root);
             tui::run_local_scanning(
                 root,
                 database,
                 mode == ScanMode::LocalRefresh,
-                options
-                    .get_one::<String>("scan-method")
-                    .is_some_and(|v| v == "mft"),
+                ntfs_mft,
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,
@@ -1637,18 +1675,68 @@ fn dispatch(
     {
         match api_cli::use_local_mft(options, root) {
             Ok(false) => {
-                return finish(
-                    render_local_index_streamed(
-                        options,
+                let explicit_index = options.get_one::<PathBuf>("index-file").is_some();
+                let explicit_mft = options
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft");
+                let result = render_local_index_streamed(
+                    options,
+                    root,
+                    output.expect("text output selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    appearance,
+                );
+                if result.is_ok() || explicit_index || explicit_mft {
+                    return finish(result, appearance);
+                }
+                // Bare `--indexed=true` without a running server or existing DB: fall back to local scan.
+                let fallback = if root.is_file() {
+                    let local_started = Instant::now();
+                    zdirstat::scan::reconcile::single_file_snapshot(root)
+                        .map_err(FrameError::from)
+                        .inspect(|_| {
+                            let local_ms = local_started.elapsed().as_secs_f64() * 1000.0;
+                            zdirstat::profile::update(|p| {
+                                p.mode = "local_file_fallback".into();
+                                p.scan_method = "walk".into();
+                                p.db_hit = false;
+                                p.o1_fast_path = false;
+                                p.local_scan_ms = local_ms;
+                                p.files_stat = 1;
+                                p.files_reused = 0;
+                                p.total_entries = 1;
+                            });
+                        })
+                } else {
+                    local_input::open_with_options(
                         root,
-                        output.take().expect("text output selected"),
+                        resolve_requested_scan_method_mft(options, root),
+                        glyphs == Glyphs::Utf8,
+                        metric == ByteMetric::Apparent,
+                    )
+                };
+                let fallback_result = fallback.and_then(|snapshot| {
+                    let appearance = if matches!(output, Some(Output::Stdout)) {
+                        Appearance {
+                            theme: Some(appearance.resolve_cli()),
+                            ..appearance
+                        }
+                    } else {
+                        appearance
+                    };
+                    report_scan(&snapshot, appearance);
+                    render(
+                        &snapshot,
+                        output.take().expect("output selected"),
                         metric,
                         age_source,
                         glyphs,
                         appearance,
-                    ),
-                    appearance,
-                );
+                    )
+                });
+                return finish(fallback_result, appearance);
             }
             Ok(true) => {
                 return finish(
@@ -1675,6 +1763,128 @@ fn dispatch(
     } else {
         false
     };
+    if mode == ScanMode::ServerLive
+        && !direct_live_preview
+        && let Some(selected_output) = output.as_ref()
+    {
+        let (treemap, bounds, metrics, clip) = direct_geometry(selected_output);
+        match api_cli::try_cached_view(
+            config.as_ref().expect("indexed config"),
+            options,
+            root,
+            treemap,
+            bounds,
+            metrics,
+            clip,
+            metric,
+            age_source,
+        ) {
+            Ok(api_cli::CachedViewResult::Paged {
+                projection,
+                issues,
+                metrics,
+                clip,
+                catch_up,
+            }) => {
+                for issue in issues {
+                    diagnostic(
+                        appearance,
+                        StyleRole::Warning,
+                        &format!("{:?}: {}", issue.path, issue.message),
+                    );
+                }
+                let result = render_paged_map(
+                    projection,
+                    output.take().expect("output selected"),
+                    metric,
+                    glyphs,
+                    appearance,
+                    metrics,
+                    clip,
+                );
+                if let Some(catch_up) = catch_up {
+                    let flushed = stdout.lock().flush();
+                    catch_up.finish();
+                    return finish(result.and(flushed.map_err(Into::into)), appearance);
+                }
+                return finish(result, appearance);
+            }
+            Ok(api_cli::CachedViewResult::Snapshot { snapshot, catch_up }) => {
+                let render_appearance = if matches!(output, Some(Output::Stdout)) {
+                    Appearance {
+                        theme: Some(appearance.resolve_cli()),
+                        ..appearance
+                    }
+                } else {
+                    appearance
+                };
+                report_scan(&snapshot, render_appearance);
+                let result = render(
+                    &snapshot,
+                    output.take().expect("output selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    render_appearance,
+                );
+                if let Some(catch_up) = catch_up {
+                    let flushed = stdout.lock().flush();
+                    catch_up.finish();
+                    return finish(result.and(flushed.map_err(Into::into)), appearance);
+                }
+                return finish(result, appearance);
+            }
+            Ok(api_cli::CachedViewResult::LocalFallback) => {
+                let fallback = if root.is_file() {
+                    let local_started = Instant::now();
+                    zdirstat::scan::reconcile::single_file_snapshot(root)
+                        .map_err(FrameError::from)
+                        .inspect(|_| {
+                            let local_ms = local_started.elapsed().as_secs_f64() * 1000.0;
+                            zdirstat::profile::update(|p| {
+                                p.mode = "local_file_fallback".into();
+                                p.scan_method = "walk".into();
+                                p.db_hit = false;
+                                p.o1_fast_path = false;
+                                p.local_scan_ms = local_ms;
+                                p.files_stat = 1;
+                                p.files_reused = 0;
+                                p.total_entries = 1;
+                            });
+                        })
+                } else {
+                    local_input::open_with_options(
+                        root,
+                        resolve_requested_scan_method_mft(options, root),
+                        glyphs == Glyphs::Utf8,
+                        metric == ByteMetric::Apparent,
+                    )
+                };
+                let fallback_result = fallback.and_then(|snapshot| {
+                    let render_appearance = if matches!(output, Some(Output::Stdout)) {
+                        Appearance {
+                            theme: Some(appearance.resolve_cli()),
+                            ..appearance
+                        }
+                    } else {
+                        appearance
+                    };
+                    report_scan(&snapshot, render_appearance);
+                    render(
+                        &snapshot,
+                        output.take().expect("output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        render_appearance,
+                    )
+                });
+                return finish(fallback_result, appearance);
+            }
+            Ok(api_cli::CachedViewResult::NeedsOpen) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     let snapshot = match mode {
         ScanMode::ServerLive if !direct_live_preview => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
@@ -1750,9 +1960,7 @@ fn dispatch(
                     } else {
                         local_input::open_with_preview(
                             root,
-                            options
-                                .get_one::<String>("scan-method")
-                                .is_some_and(|v| v == "mft"),
+                            resolve_requested_scan_method_mft(options, root),
                             glyphs == Glyphs::Utf8,
                             metric == ByteMetric::Apparent,
                             cancellation.clone(),
@@ -1792,9 +2000,7 @@ fn dispatch(
                 } else {
                     local_input::open_with_options(
                         root,
-                        options
-                            .get_one::<String>("scan-method")
-                            .is_some_and(|v| v == "mft"),
+                        resolve_requested_scan_method_mft(options, root),
                         glyphs == Glyphs::Utf8,
                         output.is_some() && metric == ByteMetric::Apparent,
                     )
@@ -2023,25 +2229,26 @@ mod automatic_index_tests {
 
     #[test]
     fn foreground_defaults_to_platform_scan_method() {
-        assert_eq!(default_scan_method(true), "mft");
-        assert_eq!(default_scan_method(false), "walk");
-        let options = command().try_get_matches_from(["zdirstat"]).unwrap();
-        assert_eq!(
-            options.get_one::<String>("scan-method").map(String::as_str),
-            Some(if cfg!(windows) { "mft" } else { "walk" })
-        );
-        let options = command()
-            .try_get_matches_from(["zdirstat", "--scan-method", "mft"])
-            .unwrap();
-        assert_eq!(
-            options.get_one::<String>("scan-method").map(String::as_str),
-            Some("mft")
-        );
         for (arguments, expected) in [
-            (
-                vec!["zdirstat", "index"],
-                if cfg!(windows) { "mft" } else { "walk" },
-            ),
+            (vec!["zdirstat"], "auto"),
+            (vec!["zdirstat", "--scan-method", "auto"], "auto"),
+            (vec!["zdirstat", "--scan-method", "walk"], "walk"),
+            (vec!["zdirstat", "--scan-method", "mft"], "mft"),
+        ] {
+            let options = command().try_get_matches_from(arguments).unwrap();
+            assert_eq!(
+                options.get_one::<String>("scan-method").map(String::as_str),
+                Some(expected)
+            );
+            if expected == "mft" {
+                assert!(resolve_scan_method_mft(&options, Path::new(".")));
+            } else if expected == "walk" {
+                assert!(!resolve_scan_method_mft(&options, Path::new(".")));
+            }
+        }
+        for (arguments, expected) in [
+            (vec!["zdirstat", "index"], "auto"),
+            (vec!["zdirstat", "index", "--scan-method", "auto"], "auto"),
             (vec!["zdirstat", "index", "--scan-method", "walk"], "walk"),
             (vec!["zdirstat", "index", "--scan-method", "mft"], "mft"),
         ] {

@@ -146,8 +146,11 @@ fn open_input(
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
         check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
         let mut progress = ScanProgress::new(io::stderr().is_terminal(), unicode);
-        directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
+        let scan_started = std::time::Instant::now();
+        let mut used_dust = false;
+        let result = directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
             if !observed && !ntfs_mft {
+                used_dust = true;
                 let provider = DustSnapshotProvider;
                 let snapshot = if progress.enabled {
                     use zdirstat::loading::LoadingProgressReporter;
@@ -187,7 +190,36 @@ fn open_input(
             } else {
                 NativeSnapshotProvider.scan(&path, None, &mut visit)
             }
-        })
+        });
+        let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(snapshot) = &result {
+            let used_mft = progress.used_mft;
+            let dirs = snapshot.root().descendants.directories + 1;
+            let files = snapshot.root().descendants.files;
+            zdirstat::profile::update(|p| {
+                p.mode = if used_dust {
+                    "local_walk_dust".into()
+                } else if used_mft {
+                    "local_mft".into()
+                } else {
+                    "local_walk_native".into()
+                };
+                p.scan_method = if used_mft {
+                    "mft".into()
+                } else {
+                    "walk".into()
+                };
+                p.db_hit = false;
+                p.o1_fast_path = false;
+                p.local_scan_ms = scan_ms;
+                p.dirs_stat = if used_mft { 0 } else { dirs };
+                p.dirs_skipped = 0;
+                p.dirs_enumerated = if used_mft { 0 } else { dirs };
+                p.files_stat = if used_mft { 0 } else { files };
+                p.files_reused = 0;
+            });
+        }
+        result
     } else if metadata.is_file() {
         open_archive(&path)?.ok_or_else(|| {
             format!("open {path:?}: expected a directory or a supported archive").into()

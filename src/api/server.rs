@@ -31,10 +31,11 @@ use tokio::{
 };
 
 use super::{
-    ForceRefreshState, ForceRefreshStatus, ForceRefreshTicket, Gap, MAX_QUERY_PAGE,
-    PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest, QueryResult, ReconcileReply,
-    ReconcileRequest, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
-    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
+    CachedViewOutcome, CachedViewRequest, CachedViewResponse, ForceRefreshState,
+    ForceRefreshStatus, ForceRefreshTicket, Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter,
+    Progress, Query, QueryRequest, QueryResult, ReconcileReply, ReconcileRequest, Refresh,
+    RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest, SnapshotData,
+    SnapshotResponse, SnapshotSync, Status, StreamAck, StreamEvent, codec::path::FORMAT,
     listener::Token,
 };
 use crate::{
@@ -1598,6 +1599,7 @@ impl Api {
         let router = Router::new()
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
+            .route("/v1/cached-view", post(cached_view))
             .route("/v1/scoped-snapshot", post(scoped_snapshot))
             .route("/v1/query", post(query))
             .route("/v1/root-query", post(root_query))
@@ -2008,6 +2010,189 @@ fn retained_observations(snapshot: crate::snapshot::Snapshot) -> Option<Snapshot
     has_observed_descendants.then(|| retained_unobserved_snapshot(snapshot, Vec::new()))
 }
 
+fn snapshot_sync(
+    refresh: &dyn Refresh,
+    indexed_root: &std::path::Path,
+    fallback_scope: &std::path::Path,
+    data: &SnapshotData,
+) -> SnapshotSync {
+    const MAX_INCOMPLETE_DIRS: usize = 4096;
+    let scope_path = data
+        .entries
+        .iter()
+        .find(|entry| entry.id == data.root)
+        .map_or(fallback_scope, |entry| entry.path.as_path());
+    let mut sync = refresh
+        .scope_sync(indexed_root, scope_path)
+        .unwrap_or_default();
+    let mut incomplete_dirs = Vec::new();
+    let mut has_stale_or_incomplete = false;
+    let mut overflowed = false;
+    for entry in &data.entries {
+        if entry.stale
+            || (entry.id == data.root && entry.coverage != crate::snapshot::Coverage::Complete)
+        {
+            has_stale_or_incomplete = true;
+        }
+        if entry.kind == crate::snapshot::EntryKind::Directory
+            && (entry.coverage != crate::snapshot::Coverage::Complete || entry.stale)
+        {
+            has_stale_or_incomplete = true;
+            if incomplete_dirs.len() < MAX_INCOMPLETE_DIRS {
+                incomplete_dirs.push(entry.id);
+            } else {
+                overflowed = true;
+            }
+        }
+    }
+    if overflowed {
+        sync.watched = false;
+        sync.fresh = false;
+    }
+    if has_stale_or_incomplete {
+        sync.fresh = false;
+    }
+    sync.incomplete_dirs = incomplete_dirs;
+    sync
+}
+
+async fn cached_view(
+    State(api): State<Api>,
+    request: Result<Json<CachedViewRequest>, JsonRejection>,
+) -> Result<Response, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !request.min_width.is_finite()
+        || !request.min_height.is_finite()
+        || request.min_width <= 0.0
+        || request.min_height <= 0.0
+    {
+        return Err(Failure::BadRequest);
+    }
+    let roots = api.inner.refresh.roots();
+    let configured_root = containing_root(&roots, &request.path);
+    let configured = configured_root.is_some();
+    let refresh = Arc::clone(&api.inner.refresh);
+    api.read(move |read| {
+        let watermark = read.watermark();
+        let indexed = read
+            .roots()?
+            .into_iter()
+            .filter(|candidate| {
+                configured_root.as_ref().is_none_or(|configured| {
+                    candidate.components().count() >= configured.components().count()
+                }) && (dunce::simplified(candidate) == dunce::simplified(&request.path)
+                    || super::mutation_path_in_scope(
+                        dunce::simplified(candidate),
+                        dunce::simplified(&request.path),
+                    ))
+            })
+            .max_by_key(|candidate| candidate.components().count());
+        let Some(indexed) = indexed else {
+            drop(read);
+            let response = CachedViewResponse {
+                watermark,
+                outcome: CachedViewOutcome::Unindexed { configured },
+            };
+            let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+            return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+        };
+        let lookup_path = if dunce::simplified(&indexed) == dunce::simplified(&request.path) {
+            indexed.clone()
+        } else {
+            indexed.join(
+                dunce::simplified(&request.path)
+                    .strip_prefix(dunce::simplified(&indexed))
+                    .map_err(|_| Failure::BadRequest)?,
+            )
+        };
+        let Some(entry) = read.by_path(&indexed, &lookup_path)? else {
+            drop(read);
+            let response = CachedViewResponse {
+                watermark,
+                outcome: CachedViewOutcome::Unindexed { configured },
+            };
+            let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+            return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+        };
+        let Some(reference_at) = read.root_reference(&indexed)? else {
+            drop(read);
+            let response = CachedViewResponse {
+                watermark,
+                outcome: CachedViewOutcome::Unindexed { configured },
+            };
+            let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+            return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+        };
+        let sync = refresh
+            .scope_sync(&indexed, &entry.entry.path)
+            .unwrap_or_default();
+        let outcome = match entry.entry.kind {
+            crate::snapshot::EntryKind::File => {
+                if !entry.entry.stale && entry.entry.coverage == crate::snapshot::Coverage::Complete
+                {
+                    CachedViewOutcome::FreshFile {
+                        entry: entry.entry,
+                        reference_at,
+                        sync,
+                    }
+                } else {
+                    CachedViewOutcome::NeedsDelta { sync }
+                }
+            }
+            crate::snapshot::EntryKind::Directory => {
+                let clean = !entry.entry.stale
+                    && entry.entry.coverage == crate::snapshot::Coverage::Complete
+                    && entry.direct_coverage == crate::snapshot::Coverage::Complete
+                    && sync.fresh
+                    && sync.dirty_paths.is_empty();
+                if clean {
+                    let issues = read.scoped_scan_issues(&indexed, &entry.entry.path, &|| false)?;
+                    let treemap = crate::map::Treemap::with_physical_footprint(
+                        request.min_width,
+                        request.min_height,
+                    )
+                    .with_age_source(request.age_source);
+                    let layout_request = crate::map::LayoutRequest {
+                        root: entry.entry.id,
+                        metric: request.metric,
+                        bounds: request.bounds,
+                    };
+                    match treemap.layout_pinned_cached(
+                        &read,
+                        &indexed,
+                        entry,
+                        layout_request,
+                        reference_at,
+                        crate::map::StagedTreeLimits {
+                            max_children: u32::MAX,
+                            max_retained: 100_000,
+                        },
+                        &|| false,
+                    ) {
+                        Ok(projection) if issues.is_empty() => CachedViewOutcome::FreshDirectory {
+                            layout: projection.layout,
+                            entries: projection.entries.into_values().collect(),
+                            reference_at: projection.reference_at,
+                            unknown_count: projection.unknown_count.map(|count| count as u64),
+                            issues,
+                            sync,
+                        },
+                        _ => CachedViewOutcome::NeedsDelta { sync },
+                    }
+                } else {
+                    CachedViewOutcome::NeedsDelta { sync }
+                }
+            }
+            _ => CachedViewOutcome::NeedsDelta { sync },
+        };
+        drop(read);
+        let response = CachedViewResponse { watermark, outcome };
+        let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    })
+    .await
+}
+
 async fn snapshot(
     State(api): State<Api>,
     request: Result<Json<RootRequest>, JsonRejection>,
@@ -2016,6 +2201,7 @@ async fn snapshot(
     let roots = api.inner.refresh.roots();
     let configured_root = containing_root(&roots, &root);
     let configured = configured_root.is_some();
+    let refresh = Arc::clone(&api.inner.refresh);
     api.read(move |read| {
         let indexed = read
             .roots()?
@@ -2126,11 +2312,16 @@ async fn snapshot(
             }
         };
         // Release the pinned SQLite read before serializing the response.
-        let response = SnapshotResponse {
-            watermark: read.watermark(),
-            snapshot,
-        };
+        let watermark = read.watermark();
         drop(read);
+        let sync = snapshot
+            .as_ref()
+            .map(|data| snapshot_sync(refresh.as_ref(), &indexed, &root, data));
+        let response = SnapshotResponse {
+            watermark,
+            snapshot,
+            sync,
+        };
         let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
@@ -2142,6 +2333,7 @@ async fn scoped_snapshot(
     request: Result<Json<super::ScopedSnapshotAtRequest>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let refresh = Arc::clone(&api.inner.refresh);
     api.read(move |read| {
         if request
             .watermark
@@ -2154,11 +2346,15 @@ async fn scoped_snapshot(
         let snapshot = read
             .snapshot_scope(&root, &scope)?
             .ok_or(Failure::MissingDirectory)?;
-        let response = SnapshotResponse {
-            watermark: read.watermark(),
-            snapshot: Some(SnapshotData::from_snapshot(snapshot, None, Vec::new())),
-        };
+        let watermark = read.watermark();
         drop(read);
+        let data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+        let sync = Some(snapshot_sync(refresh.as_ref(), &root, &scope, &data));
+        let response = SnapshotResponse {
+            watermark,
+            snapshot: Some(data),
+            sync,
+        };
         let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })

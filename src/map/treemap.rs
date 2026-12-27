@@ -61,12 +61,20 @@ impl Treemap {
         }
     }
 
-    pub(super) fn with_physical_footprint(min_width: f64, min_height: f64) -> Self {
+    pub fn with_physical_footprint(min_width: f64, min_height: f64) -> Self {
         Self {
             min_width,
             min_height,
             ..Self::default()
         }
+    }
+
+    pub fn min_width(self) -> f64 {
+        self.min_width
+    }
+
+    pub fn min_height(self) -> f64 {
+        self.min_height
     }
 
     pub(crate) fn one_level(mut self) -> Self {
@@ -1184,8 +1192,12 @@ impl Treemap {
         if let Some(progress) = progress {
             progress.set_total(root_entry.entry.descendants.files);
         }
-        let unknown_count = read
-            .count_unknown_in_scope_with(
+        let unknown_count = if progress.is_none()
+            && matches!(root_entry.entry.subtree_bytes.get(metric), Bytes::Known(_))
+        {
+            0
+        } else {
+            read.count_unknown_in_scope_with(
                 &root,
                 &root_entry.entry.path,
                 metric,
@@ -1198,7 +1210,8 @@ impl Treemap {
                     }
                 },
             )?
-            .ok_or(Error::Invalid("treemap scope missing"))?;
+            .ok_or(Error::Invalid("treemap scope missing"))?
+        };
         let reference_at = read
             .root_reference(&root)?
             .ok_or(Error::Invalid("treemap root has no reference time"))?;
@@ -1328,6 +1341,78 @@ impl Treemap {
                     &input,
                     child_request,
                     max_retained,
+                    cancel,
+                    true,
+                )
+            },
+        )
+    }
+
+    /// Lay out only the visible tiles of a pinned index directory in O(visible tiles),
+    /// using precomputed `subtree_bytes` rollups without scanning hidden descendants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_pinned_cached(
+        &self,
+        read: &crate::index::Read,
+        root: &std::path::Path,
+        root_entry: crate::index::IndexedEntry,
+        request: LayoutRequest,
+        reference_at: std::time::SystemTime,
+        limits: StagedTreeLimits,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<PagedTreeLayout, crate::index::Error> {
+        use crate::index::Error;
+        let bounds = request.bounds;
+        if ![
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            bounds.width(),
+            bounds.height(),
+            bounds.width() * bounds.height(),
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+            || bounds.width() < 0.0
+            || bounds.height() < 0.0
+        {
+            return Err(Error::Invalid("invalid cached treemap bounds"));
+        }
+        if limits.max_retained == 0 || self.min_width * self.min_height <= 0.0 {
+            return Err(Error::Invalid(
+                "cached treemap requires a positive footprint and retention limit",
+            ));
+        }
+        let metric = effective_metric(&root_entry.entry, request.metric);
+        let unknown_count = if matches!(root_entry.entry.subtree_bytes.get(metric), Bytes::Known(_))
+        {
+            Some(0)
+        } else {
+            None
+        };
+        self.assemble_tree(
+            root_entry,
+            request,
+            TreeAssembly {
+                reference_at,
+                unknown_count,
+                max_retained: limits.max_retained,
+                cancel,
+            },
+            &mut |directory, child_request| {
+                let input = DirectoryInput::pinned(
+                    read,
+                    root,
+                    directory.entry.id,
+                    metric,
+                    limits.max_children,
+                    cancel,
+                )?;
+                self.layout_staged_directory_inner(
+                    &input,
+                    child_request,
+                    limits.max_retained,
                     cancel,
                     true,
                 )

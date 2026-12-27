@@ -91,6 +91,28 @@ pub(crate) mod optional_path {
     }
 }
 
+pub(crate) mod path_vec {
+    use serde::{Serialize, Serializer};
+
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Native(#[serde(with = "super::path")] PathBuf);
+    #[derive(Serialize)]
+    struct NativeRef<'a>(#[serde(with = "super::path")] &'a Path);
+
+    pub fn serialize<S: Serializer>(value: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(value.iter().map(|path| NativeRef(path.as_path())))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PathBuf>, D::Error> {
+        Vec::<Native>::deserialize(deserializer)
+            .map(|values| values.into_iter().map(|path| path.0).collect())
+    }
+}
+
 pub(crate) mod query_text {
     use std::ffi::OsString;
 

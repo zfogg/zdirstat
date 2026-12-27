@@ -110,6 +110,9 @@ pub trait Refresh: Send + Sync + 'static {
     fn reconcile(&self, _root: &Path, _completion: ReconcileCompletion) -> bool {
         false
     }
+    fn scope_sync(&self, _root: &Path, _scope: &Path) -> Option<SnapshotSync> {
+        None
+    }
 }
 
 pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
@@ -333,10 +336,70 @@ pub(crate) struct ScopedSnapshotAtRequest {
     pub watermark: Option<Revision>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSync {
+    pub fresh: bool,
+    pub watched: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "codec::path_vec"
+    )]
+    pub dirty_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_dirs: Vec<EntryId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotResponse {
     pub watermark: Revision,
     pub snapshot: Option<SnapshotData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SnapshotSync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedViewRequest {
+    #[serde(with = "codec::path")]
+    pub path: PathBuf,
+    pub metric: crate::snapshot::ByteMetric,
+    pub age_source: crate::map::AgeSource,
+    pub bounds: crate::map::LayoutRect,
+    pub min_width: f64,
+    pub min_height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CachedViewOutcome {
+    FreshFile {
+        entry: Entry,
+        #[serde(with = "codec::time")]
+        reference_at: SystemTime,
+        sync: SnapshotSync,
+    },
+    FreshDirectory {
+        layout: crate::map::Layout,
+        entries: Vec<IndexedEntry>,
+        #[serde(with = "codec::time")]
+        reference_at: SystemTime,
+        unknown_count: Option<u64>,
+        issues: Vec<ScanIssue>,
+        sync: SnapshotSync,
+    },
+    NeedsDelta {
+        sync: SnapshotSync,
+    },
+    Unindexed {
+        configured: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedViewResponse {
+    pub watermark: Revision,
+    #[serde(flatten)]
+    pub outcome: CachedViewOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,5 +876,73 @@ mod commit_activity_tests {
                 .contains("Database work: 5")
         );
         assert!(serde_json::to_string(&progress).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_sync_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_sync_round_trips_with_native_paths_and_omits_empty_fields() {
+        #[cfg(unix)]
+        let unusual = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'a', 0xff, b'b']))
+        };
+        #[cfg(windows)]
+        let unusual = {
+            use std::os::windows::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_wide(&[
+                b'C' as u16,
+                b':' as u16,
+                b'\\' as u16,
+                0xd800,
+                b'b' as u16,
+            ]))
+        };
+        let response = SnapshotResponse {
+            watermark: Revision(7),
+            snapshot: None,
+            sync: Some(SnapshotSync {
+                fresh: false,
+                watched: true,
+                dirty_paths: vec![PathBuf::from("/scope/dir"), unusual],
+                incomplete_dirs: vec![EntryId(3), EntryId(9)],
+            }),
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert!(encoded.get("sync").is_some());
+        let decoded: SnapshotResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, response);
+
+        let clean = SnapshotSync {
+            fresh: true,
+            watched: true,
+            dirty_paths: Vec::new(),
+            incomplete_dirs: Vec::new(),
+        };
+        let clean_json = serde_json::to_value(&clean).unwrap();
+        assert!(clean_json.get("dirty_paths").is_none());
+        assert!(clean_json.get("incomplete_dirs").is_none());
+        assert_eq!(
+            serde_json::from_value::<SnapshotSync>(clean_json).unwrap(),
+            clean
+        );
+    }
+
+    #[test]
+    fn snapshot_response_without_sync_field_decodes_as_none() {
+        let legacy = serde_json::json!({
+            "watermark": 4,
+            "snapshot": null
+        });
+        let decoded: SnapshotResponse = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.watermark, Revision(4));
+        assert_eq!(decoded.snapshot, None);
+        assert_eq!(decoded.sync, None);
+
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert!(encoded.get("sync").is_none());
     }
 }

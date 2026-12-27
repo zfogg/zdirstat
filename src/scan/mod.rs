@@ -31,6 +31,7 @@ mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
 pub mod progressive;
+pub mod reconcile;
 mod root_preview;
 #[cfg(windows)]
 mod windows_dirinfo;
@@ -1502,7 +1503,7 @@ pub(crate) fn check_directory(entry: &Entry) -> io::Result<()> {
     Ok(())
 }
 
-fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()> {
+pub(crate) fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()> {
     let previous_ids: HashMap<_, _> = previous
         .into_iter()
         .flat_map(Snapshot::entries)
@@ -1593,7 +1594,7 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
     }
 }
 
-fn account(nodes: &mut [Node]) {
+pub(crate) fn account(nodes: &mut [Node]) {
     // NOTE: zdirstat attributes each hard-linked filesystem object once
     // (`ByteAttribution::OncePerObject`) so shared hard links are not
     // double-counted in subtree totals. WinDirStat 2.9.3 has a bug where it

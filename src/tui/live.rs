@@ -220,6 +220,7 @@ async fn follow(
                     response = client.status().await.map(|status| SnapshotResponse {
                         watermark: status.watermark,
                         snapshot: None,
+                        sync: None,
                     });
                 } else {
                     operation.finish_result(&response);

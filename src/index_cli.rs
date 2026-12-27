@@ -263,18 +263,11 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .get_one::<PathBuf>("root")
         .cloned()
         .map_or_else(default_root, Ok)?;
-    let requested_mft = matches
-        .get_one::<String>("scan-method")
-        .is_some_and(|value| value == "mft");
+    let expanded = crate::local_input::expand_home(&requested)?;
+    let requested_mft = crate::resolve_scan_method_mft(matches, &expanded);
     #[cfg(windows)]
     let selected = requested_mft
-        .then(|| {
-            crate::local_input::expand_home(&requested)
-                .ok()
-                .and_then(|path| {
-                    zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&path).ok()
-                })
-        })
+        .then(|| zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&expanded).ok())
         .flatten();
     let root = crate::local_input::resolve_directory(&requested)?;
     crate::local_input::check_scan_root(&root)?;

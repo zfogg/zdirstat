@@ -13,6 +13,7 @@ pub mod index;
 pub mod map;
 pub mod palette;
 pub mod png_export;
+pub mod profile;
 pub mod query;
 pub mod scan;
 pub mod snapshot;

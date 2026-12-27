@@ -137,7 +137,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
-            ntfs_mft: cfg!(windows),
+            ntfs_mft: cfg!(any(windows, target_os = "linux", target_os = "macos")),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
             estimate_initial_walk_rate: false,
@@ -182,6 +182,13 @@ pub enum RefreshRequest {
     Fresh,
     UnknownRoot,
     Stopping,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeSyncState {
+    pub fresh: bool,
+    pub watched: bool,
+    pub dirty_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -245,7 +252,9 @@ struct RootState {
     ready_at: Instant,
     reconcile_at: Instant,
     active: bool,
+    active_path: Option<PathBuf>,
     active_generation: Option<u64>,
+    watch_complete: bool,
     last_completed: Option<SystemTime>,
     queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
@@ -519,7 +528,9 @@ impl RefreshHandle {
                         now
                     },
                     active: false,
+                    active_path: None,
                     active_generation: None,
+                    watch_complete: false,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
@@ -751,7 +762,9 @@ impl RefreshHandle {
                     now
                 },
                 active: false,
+                active_path: None,
                 active_generation: None,
+                watch_complete: false,
                 last_completed: None,
                 queued_reconcile: None,
                 active_reconcile: None,
@@ -871,7 +884,9 @@ impl RefreshHandle {
                     ready_at: now,
                     reconcile_at: now + Duration::from_secs(365 * 24 * 3600),
                     active: false,
+                    active_path: None,
                     active_generation: None,
+                    watch_complete: false,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
@@ -964,6 +979,117 @@ impl RefreshHandle {
         self.0.wake();
         Ok(generation)
     }
+
+    pub fn scope_sync_state(&self, root: &Path, scope: &Path) -> Option<ScopeSyncState> {
+        const MAX_DIRTY_PATHS: usize = 512;
+        let (watch_complete, initial_done, reconcile_at, on_demand, mut dirty_paths) = {
+            let states = self.0.roots.lock().unwrap();
+            let state = states.get(root).or_else(|| {
+                let simplified = dunce::simplified(root);
+                states
+                    .iter()
+                    .find(|(candidate, _)| dunce::simplified(candidate) == simplified)
+                    .map(|(_, state)| state)
+            })?;
+            let mut dirty_paths = Vec::new();
+            let mut record = |path: &Path| {
+                let p_simple = dunce::simplified(path);
+                let s_simple = dunce::simplified(scope);
+                if s_simple.starts_with(p_simple) {
+                    dirty_paths.push(scope.to_path_buf());
+                } else if let Ok(relative) = p_simple.strip_prefix(s_simple) {
+                    if path.starts_with(scope) {
+                        dirty_paths.push(path.to_path_buf());
+                    } else {
+                        dirty_paths.push(scope.join(relative));
+                    }
+                }
+            };
+            for path in &state.pending {
+                record(path);
+            }
+            for path in state.retries.keys() {
+                record(path);
+            }
+            for path in &state.managed_batch {
+                record(path);
+            }
+            for path in state.initial_file_hints.keys() {
+                record(path);
+            }
+            if let Some(reconcile) = &state.queued_reconcile {
+                record(&reconcile.path);
+            }
+            if state.active
+                && let Some(active_path) = &state.active_path
+            {
+                record(active_path);
+            }
+            (
+                state.watch_complete,
+                !state.managed_initial_pending && state.last_completed.is_some(),
+                state.reconcile_at,
+                state.on_demand,
+                dirty_paths,
+            )
+        };
+        dirty_paths.sort();
+        let mut coalesced: Vec<PathBuf> = Vec::with_capacity(dirty_paths.len());
+        for path in dirty_paths {
+            if coalesced
+                .last()
+                .is_some_and(|ancestor| path.starts_with(ancestor))
+            {
+                continue;
+            }
+            coalesced.push(path);
+        }
+        let mut dirty_paths = coalesced;
+        let readonly = is_readonly_mount(scope);
+        let mut watched = watch_complete || readonly;
+        if dirty_paths.len() > MAX_DIRTY_PATHS {
+            dirty_paths.clear();
+            watched = false;
+        }
+        let in_window = readonly || reconcile_at > Instant::now();
+        let fresh = watched && initial_done && in_window && dirty_paths.is_empty() && !on_demand;
+        Some(ScopeSyncState {
+            fresh,
+            watched,
+            dirty_paths,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn is_readonly_mount(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is NUL-terminated and stat points to valid writable storage.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    (stat.f_flag & libc::ST_RDONLY) != 0
+}
+
+#[cfg(not(unix))]
+fn is_readonly_mount(_path: &Path) -> bool {
+    false
+}
+
+fn set_watch_complete(shared: &Shared, watch_path: &Path, complete: bool) {
+    let mut states = shared.roots.lock().unwrap();
+    for (root, state) in states.iter_mut() {
+        if root == watch_path
+            || (!state.configured
+                && dunce::simplified(root).starts_with(dunce::simplified(watch_path)))
+        {
+            state.watch_complete = complete;
+        }
+    }
 }
 
 fn same_filesystem(root: &Path, requested: &Path) -> bool {
@@ -1010,7 +1136,7 @@ fn root_prefers_resumable_walk(settings: &Settings, root: &Path) -> bool {
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        crate::scan::ntfs::probe(root).is_err()
+        !crate::scan::ntfs::is_ntfs_path(root) || crate::scan::ntfs::probe(root).is_err()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1314,6 +1440,21 @@ impl RootWatch {
         }
     }
 
+    fn is_complete(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let partial = self.partial_paths.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let partial = false;
+        self.current.is_some()
+            && !self.overflow.load(Ordering::Acquire)
+            && self.dropped.load(Ordering::Relaxed) == 0
+            && !partial
+    }
+
+    fn sync_watch_complete(&self, shared: &Shared) {
+        set_watch_complete(shared, &self.path, self.is_complete());
+    }
+
     fn check(
         &mut self,
         sender: &SyncSender<(usize, Event)>,
@@ -1336,6 +1477,7 @@ impl RootWatch {
         let same_identity = self.current.as_ref().map(|(identity, _)| *identity) == identity;
         let overflowed = self.overflow.load(Ordering::Acquire);
         if same_identity && !overflowed && !retry_partial {
+            self.sync_watch_complete(shared);
             return;
         }
         // A live notify watcher continues delivering events after a burst or
@@ -1355,10 +1497,12 @@ impl RootWatch {
             if initialized {
                 self.enqueue(shared, self.path.clone(), Instant::now());
             }
+            self.sync_watch_complete(shared);
             return;
         }
 
         self.current = None;
+        set_watch_complete(shared, &self.path, false);
         #[cfg(target_os = "linux")]
         {
             self.partial_retry_at = None;
@@ -1371,7 +1515,8 @@ impl RootWatch {
         }
         if let Some(identity) = identity {
             let sender = sender.clone();
-            let shared = Arc::clone(shared);
+            let callback_shared = Arc::clone(shared);
+            let watch_path = self.path.clone();
             let overflow = Arc::clone(&self.overflow);
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
@@ -1417,18 +1562,20 @@ impl RootWatch {
                                 }
                                 if matches!(
                                     sender.try_send((root_id, event)),
-                                    Err(TrySendError::Full(_))
+                                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
                                 ) {
                                     dropped.fetch_add(1, Ordering::Relaxed);
                                     overflow.store(true, Ordering::Release);
+                                    set_watch_complete(&callback_shared, &watch_path, false);
                                 }
                             }
                             _ => {
                                 dropped.fetch_add(1, Ordering::Relaxed);
                                 overflow.store(true, Ordering::Release);
+                                set_watch_complete(&callback_shared, &watch_path, false);
                             }
                         }
-                        shared.wake();
+                        callback_shared.wake();
                     })
                     .and_then(|mut watcher| {
                         #[cfg(target_os = "linux")]
@@ -1492,12 +1639,16 @@ impl RootWatch {
                     );
                     self.reported_error = true;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    self.sync_watch_complete(shared);
+                    return;
+                }
             }
         }
         if initialized {
             self.enqueue(shared, self.path.clone(), Instant::now());
         }
+        self.sync_watch_complete(shared);
     }
 
     #[cfg(windows)]
@@ -1528,10 +1679,11 @@ impl RootWatch {
                 }
                 if matches!(
                     sender.try_send((root_id, event)),
-                    Err(TrySendError::Full(_))
+                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
                 ) {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                     self.overflow.store(true, Ordering::Release);
+                    set_watch_complete(shared, &self.path, false);
                 }
                 shared.wake();
             },
@@ -1539,6 +1691,7 @@ impl RootWatch {
         if result.is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             self.overflow.store(true, Ordering::Release);
+            set_watch_complete(shared, &self.path, false);
             shared.wake();
         }
     }
@@ -2095,13 +2248,14 @@ fn work(
             }
             if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
                 for (id, watch) in watches.iter_mut().enumerate() {
+                    let use_mft = settings.ntfs_mft && crate::scan::ntfs::is_ntfs_path(&watch.path);
                     watch.check(
                         &sender,
                         id,
                         shared,
                         settings.state_directory.as_deref(),
                         settings.index_file.as_deref(),
-                        settings.ntfs_mft,
+                        use_mft,
                     );
                 }
                 sample_state(shared, now);
@@ -2219,6 +2373,8 @@ fn work(
                                     retries.clear();
                                     progress(status.clone());
                                 }
+                                let use_mft = settings.ntfs_mft
+                                    && crate::scan::ntfs::is_ntfs_path(&status.root);
                                 let result = refresh(
                                     index,
                                     pacer,
@@ -2230,7 +2386,7 @@ fn work(
                                     defer_unindexed_branch,
                                     (
                                         inspect_root,
-                                        settings.ntfs_mft,
+                                        use_mft,
                                         preview_enabled && !preview_touched.get(),
                                         generation,
                                         PREVIEW_ENTRY_LIMIT,
@@ -2475,6 +2631,7 @@ fn finish_scan(
         let mut states = shared.roots.lock().unwrap();
         let state = states.get_mut(&status.root).unwrap();
         state.active = false;
+        state.active_path = None;
         state.active_generation = None;
         state.last_completed = status.last_completed;
         if root_prefers_resumable_walk(settings, &status.root)
@@ -2879,6 +3036,7 @@ fn take_job(
     state.seed_chain.clear();
     state.active_generation =
         Some(generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)));
+    state.active_path = Some(path.clone());
     state.active = true;
     let labels = [
         KeyValue::new("refresh.runtime", "daemon"),
@@ -3278,6 +3436,21 @@ fn refresh_file_change(
     if pacer.wait(shared).is_break() || shared.stopping() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into());
     }
+    let refresh_parent = |changes: &mut Vec<Change>| {
+        if let Some(parent_indexed) = ancestry.get(usize::from(previous.is_some()))
+            && let Ok((parent_obs, parent_issues)) = observe_file(&parent_indexed.entry.path)
+            && parent_issues.is_empty()
+            && parent_obs.kind == EntryKind::Directory
+            && parent_obs.object == parent_indexed.entry.object
+            && (parent_obs.modified_at != parent_indexed.entry.modified_at
+                || parent_obs.bytes != parent_indexed.entry.observed_bytes)
+        {
+            changes.push(Change::Put {
+                observation: parent_obs,
+                coverage: parent_indexed.direct_coverage,
+            });
+        }
+    };
     let (observation, issues) = match observe_file(&status.path) {
         Ok(result) => result,
         Err(error)
@@ -3286,13 +3459,15 @@ fn refresh_file_change(
                 && stable_ancestors() =>
         {
             status.observed = 1;
+            let mut changes = vec![Change::Remove {
+                path: status.path.clone(),
+                at: SystemTime::now(),
+            }];
+            refresh_parent(&mut changes);
             return Ok(Some(Update::changes(
                 status.root.clone(),
                 read.root_revision(&status.root)?,
-                vec![Change::Remove {
-                    path: status.path.clone(),
-                    at: SystemTime::now(),
-                }],
+                changes,
             )));
         }
         Err(_) => return Ok(None),
@@ -3305,13 +3480,15 @@ fn refresh_file_change(
         return Ok(None);
     }
     status.observed = 1;
+    let mut changes = vec![Change::Put {
+        observation,
+        coverage: Coverage::Complete,
+    }];
+    refresh_parent(&mut changes);
     Ok(Some(Update::changes(
         status.root.clone(),
         read.root_revision(&status.root)?,
-        vec![Change::Put {
-            observation,
-            coverage: Coverage::Complete,
-        }],
+        changes,
     )))
 }
 
@@ -6796,5 +6973,140 @@ mod tests {
         assert!(completed.error.is_none());
         assert!(fresh_index.read().unwrap().watermark().0 >= 1);
         drop(resumed);
+    }
+
+    #[test]
+    fn default_settings_enable_ntfs_mft_on_supported_platforms() {
+        assert_eq!(
+            Settings::default().ntfs_mft,
+            cfg!(any(windows, target_os = "linux", target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn scope_sync_state_reports_fresh_unwatched_dirty_and_overlapping_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let sub = root.join("sub");
+        let other = root.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots().remove(0);
+        let sub = root.join("sub");
+        let other = root.join("other");
+
+        assert!(
+            handle
+                .scope_sync_state(&temp.path().join("unknown"), &sub)
+                .is_none()
+        );
+
+        // Initially unwatched and never completed.
+        let initial = handle.scope_sync_state(&root, &sub).unwrap();
+        assert!(!initial.fresh);
+        assert!(!initial.watched);
+        assert!(initial.dirty_paths.is_empty());
+
+        // Mark watched, completed, and inside reconcile window -> fresh.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.watch_complete = true;
+            state.last_completed = Some(SystemTime::now());
+            state.reconcile_at = Instant::now() + Duration::from_secs(600);
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: true,
+                watched: true,
+                dirty_paths: Vec::new(),
+            })
+        );
+
+        // Dirty path in a disjoint sibling branch leaves `sub` fresh.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.pending.insert(other.join("changed"));
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: true,
+                watched: true,
+                dirty_paths: Vec::new(),
+            })
+        );
+
+        // Descendant dirty paths coalesce nested children and mark scope non-fresh.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.pending.insert(sub.join("a"));
+            state.pending.insert(sub.join("a").join("deep"));
+            state.retries.insert(sub.join("b"), Instant::now());
+            state.active = true;
+            state.active_path = Some(sub.join("c"));
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: false,
+                watched: true,
+                dirty_paths: vec![sub.join("a"), sub.join("b"), sub.join("c")],
+            })
+        );
+
+        // Clearing active stops reporting active_path.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: false,
+                watched: true,
+                dirty_paths: vec![sub.join("a"), sub.join("b")],
+            })
+        );
+
+        // An ancestor dirty path clamps to the requested scope and subsumes children.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_batch.insert(root.clone());
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: false,
+                watched: true,
+                dirty_paths: vec![sub.clone()],
+            })
+        );
+
+        // Exceeding 512 disjoint dirty paths clears the list and drops watched.
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.pending.clear();
+            state.retries.clear();
+            state.managed_batch.clear();
+            for index in 0..513 {
+                state.pending.insert(sub.join(format!("item-{index:04}")));
+            }
+        }
+        assert_eq!(
+            handle.scope_sync_state(&root, &sub),
+            Some(ScopeSyncState {
+                fresh: false,
+                watched: false,
+                dirty_paths: Vec::new(),
+            })
+        );
     }
 }

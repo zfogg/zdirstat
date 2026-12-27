@@ -351,6 +351,7 @@ async fn initial_feed_retries_preview(
         SnapshotResponse {
             watermark: Revision(0),
             snapshot: None,
+            sync: None,
         }
     };
     let page_json = serde_json::to_value(page).unwrap();
@@ -499,6 +500,7 @@ async fn initial_feed_recovers_gap(unexpected: bool) {
                 Json(SnapshotResponse {
                     watermark: Revision(0),
                     snapshot: None,
+                    sync: None,
                 })
             }),
         )
@@ -596,7 +598,7 @@ async fn initial_feed_acknowledges_paged_commit_and_accepts_next_preview() {
     .unwrap();
     let (acknowledged, mut ack) = mpsc::unbounded_channel();
     let routes = Router::new()
-        .route("/v1/snapshot", post(|| async { Json(SnapshotResponse { watermark: Revision(0), snapshot: None }) }))
+        .route("/v1/snapshot", post(|| async { Json(SnapshotResponse { watermark: Revision(0), snapshot: None, sync: None }) }))
         .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             assert_eq!(params.get("semantic").map(String::as_str), Some("true"));
             assert_eq!(params.get("preview").map(String::as_str), Some("true"));
@@ -1649,6 +1651,7 @@ fn initial_gap_issue_tracks_stale_directory_across_materializations() {
             SnapshotResponse {
                 watermark: Revision(1),
                 snapshot: Some(data),
+                sync: None,
             },
         )
         .unwrap();
@@ -2794,6 +2797,7 @@ fn response(snapshot: &Snapshot, revision: u64) -> SnapshotResponse {
             completed_scan: None,
             subtree_scans: Vec::new(),
         }),
+        sync: None,
     }
 }
 

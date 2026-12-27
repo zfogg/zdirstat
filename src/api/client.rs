@@ -30,8 +30,9 @@ use tokio_tungstenite::{
 use url::{Host, Url};
 
 use super::{
-    PATH_FORMAT_HEADER, QueryRequest, QueryResult, ReconcileReply, ReconcileRequest, RefreshReply,
-    RootRequest, SnapshotResponse, Status, StreamAck, StreamEvent,
+    CachedViewRequest, CachedViewResponse, PATH_FORMAT_HEADER, QueryRequest, QueryResult,
+    ReconcileReply, ReconcileRequest, RefreshReply, RootRequest, SnapshotResponse, Status,
+    StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
@@ -718,6 +719,16 @@ impl Client {
         self.in_process.is_some()
     }
 
+    /// Whether requests target the local host (in-process, `localhost`, or a loopback IP).
+    pub fn is_loopback(&self) -> bool {
+        self.in_process.is_some()
+            || self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     pub(crate) fn with_direct_stage_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.direct_stage_directory = Some(directory);
         self
@@ -730,6 +741,13 @@ impl Client {
     pub async fn snapshot(&self, root: &Path) -> Result<SnapshotResponse, Error> {
         self.post("/v1/snapshot", &RootRequest { root: root.into() }, false)
             .await
+    }
+
+    pub async fn cached_view(
+        &self,
+        request: &CachedViewRequest,
+    ) -> Result<CachedViewResponse, Error> {
+        self.post("/v1/cached-view", request, false).await
     }
 
     /// Download a root snapshot while reporting received bytes.
@@ -2640,5 +2658,39 @@ mod direct_page_validation_tests {
             .is_err()
         );
         assert_eq!(sequence, Some(1));
+    }
+
+    #[test]
+    fn client_is_loopback_detects_local_and_remote_endpoints() {
+        assert!(
+            Client::new("http://127.0.0.1:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            Client::new("http://[::1]:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            Client::new("http://localhost:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            Client::new("https://LOCALHOST:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            !Client::new("https://example.com:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
+        assert!(
+            !Client::new("https://192.0.2.10:8118", None, None)
+                .unwrap()
+                .is_loopback()
+        );
     }
 }
