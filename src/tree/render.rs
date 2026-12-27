@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    file_type::{EntryIcon, ProbePolicy, resolve_entry},
+    file_type::{EntryIcon, IconColor, ProbePolicy, resolve_entry, resolve_nerd_icon},
     map::{Glyphs, StyleRole, escape_label},
     snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryKind},
     util::format::{
@@ -23,7 +23,7 @@ use super::{BoundedTree, TreeLine, TreeLineKind, TreeSort};
 /// Eighth-block fill glyphs for smooth proportional bars in UTF-8 mode.
 const EIGHTH_BLOCKS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 
-/// Controls whether entry icons are rendered alongside tree names.
+/// Controls whether and how entry icons are rendered alongside tree names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconMode {
     /// Show Unicode emoji icons in UTF-8 mode and omit icons in ASCII mode.
@@ -33,6 +33,12 @@ pub enum IconMode {
     Always,
     /// Omit icons in all glyph modes.
     Never,
+    /// Show `eza`-style Nerd Font v3 icons in UTF-8 mode and ASCII tags in ASCII mode.
+    Nerd,
+    /// Show Unicode emoji icons in UTF-8 mode and ASCII tags in ASCII mode.
+    Emoji,
+    /// Show pure ASCII tags (`[D]`, `[C]`, ...) in both UTF-8 and ASCII modes.
+    Ascii,
 }
 
 /// Presentation options for rendering a [`BoundedTree`] to terminal text.
@@ -82,6 +88,27 @@ pub fn render_tree_styled<F, S>(
 where
     F: Fn(StyleRole) -> anstyle::Style,
     S: Fn(SizeColor) -> anstyle::Style,
+{
+    render_tree_styled_with_icons(tree, options, role_style, size_style, |_| {
+        anstyle::Style::new()
+    })
+}
+
+/// Render a bounded tree with semantic palette styling including per-icon foreground colors.
+///
+/// When all style callbacks return `anstyle::Style::new()`, zero ANSI escape
+/// sequences are emitted.
+pub fn render_tree_styled_with_icons<F, S, I>(
+    tree: &BoundedTree,
+    options: RenderOptions,
+    role_style: F,
+    size_style: S,
+    icon_style: I,
+) -> String
+where
+    F: Fn(StyleRole) -> anstyle::Style,
+    S: Fn(SizeColor) -> anstyle::Style,
+    I: Fn(IconColor) -> anstyle::Style,
 {
     let width = options.width.unwrap_or(80);
     let max_cols = options.is_tty.then(|| width.saturating_sub(1));
@@ -197,9 +224,10 @@ where
                     spans.push(Span::new(rule_style, connectors));
                 }
 
-                let icon = resolve_icon(entry, *expanded, options);
-                if let Some(icon_glyph) = icon {
-                    spans.push(Span::new(plain, format!("{icon_glyph} ")));
+                let icon = resolve_icon(entry, *expanded, options, &icon_style);
+                if let Some((icon_glyph, style)) = icon {
+                    spans.push(Span::new(style, icon_glyph.to_owned()));
+                    spans.push(Span::new(plain, " ".to_owned()));
                 }
 
                 let mut name = entry_name(entry_display_path, options.glyphs);
@@ -562,31 +590,56 @@ fn format_connectors(line: &TreeLine, glyphs: Glyphs) -> String {
     out
 }
 
-fn resolve_icon(entry: &Entry, expanded: bool, options: RenderOptions) -> Option<&'static str> {
-    let show_icon = match (options.icons, options.glyphs) {
-        (IconMode::Never, _) => false,
-        (IconMode::Auto, Glyphs::Ascii) => false,
-        (IconMode::Auto, Glyphs::Utf8) | (IconMode::Always, _) => true,
+fn resolve_icon<I>(
+    entry: &Entry,
+    expanded: bool,
+    options: RenderOptions,
+    icon_style: &I,
+) -> Option<(&'static str, anstyle::Style)>
+where
+    I: Fn(IconColor) -> anstyle::Style,
+{
+    let show_icon = match (options.glyphs, options.icons) {
+        (Glyphs::Ascii, IconMode::Auto | IconMode::Never) => false,
+        (Glyphs::Ascii, IconMode::Always | IconMode::Nerd | IconMode::Emoji | IconMode::Ascii) => {
+            true
+        }
+        (Glyphs::Utf8, IconMode::Never) => false,
+        (
+            Glyphs::Utf8,
+            IconMode::Auto | IconMode::Always | IconMode::Nerd | IconMode::Emoji | IconMode::Ascii,
+        ) => true,
     };
     if !show_icon {
         return None;
     }
 
-    let icon = if entry.kind == EntryKind::Directory {
+    let policy = if options.probe_local {
+        ProbePolicy::ProbeUnknownLocal
+    } else {
+        ProbePolicy::NameOnly
+    };
+    let resolved = resolve_entry(&entry.path, entry.kind, policy);
+    let entry_icon = if entry.kind == EntryKind::Directory {
         EntryIcon::for_directory(expanded)
     } else {
-        let policy = if options.probe_local {
-            ProbePolicy::ProbeUnknownLocal
-        } else {
-            ProbePolicy::NameOnly
-        };
-        resolve_entry(&entry.path, entry.kind, policy).icon
+        resolved.icon
     };
 
-    Some(match options.glyphs {
-        Glyphs::Utf8 => icon.utf8(),
-        Glyphs::Ascii => icon.ascii_tag(),
-    })
+    match (options.glyphs, options.icons) {
+        (Glyphs::Ascii, _) | (Glyphs::Utf8, IconMode::Ascii) => Some((
+            entry_icon.ascii_tag(),
+            icon_style(IconColor::from(entry_icon)),
+        )),
+        (Glyphs::Utf8, IconMode::Nerd) => {
+            let nerd = resolve_nerd_icon(&entry.path, entry.kind, expanded, &resolved);
+            Some((nerd.glyph, icon_style(nerd.color)))
+        }
+        (Glyphs::Utf8, IconMode::Emoji | IconMode::Auto | IconMode::Always) => {
+            Some((entry_icon.utf8(), anstyle::Style::new()))
+        }
+        (Glyphs::Utf8, IconMode::Never) => None,
+    }
 }
 
 fn entry_name(path: &Path, glyphs: Glyphs) -> String {

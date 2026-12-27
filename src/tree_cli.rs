@@ -14,13 +14,14 @@ use zdirstat::{
     api,
     appearance::Appearance,
     config::Config,
+    file_type::IconStyle,
     loading::{LoadingKind, LoadingSource},
     map::{Glyphs, StyleRole},
     palette::{SizeColor, TerminalPalette, Theme},
     snapshot::{ByteMetric, Coverage, ScanIssue, Snapshot},
     tree::{
         BoundedTree, ClientTreeSource, IconMode, IndexReadTreeSource, RenderOptions, TreeError,
-        TreeOptions, TreeSort, build_snapshot_tree, build_tree, render_tree_styled,
+        TreeOptions, TreeSort, build_snapshot_tree, build_tree, render_tree_styled_with_icons,
     },
     tui::{self, FrameError},
 };
@@ -228,9 +229,13 @@ pub(crate) fn command() -> Command {
                 .help("Tree connectors, bars, and text formatting characters"),
             Arg::new("icons")
                 .long("icons")
-                .value_parser(PossibleValuesParser::new(["auto", "always", "never"]))
+                .value_parser(PossibleValuesParser::new([
+                    "auto", "nerd", "emoji", "ascii", "always", "never",
+                ]))
                 .default_value("auto")
-                .help("Entry icons (auto enables Unicode icons in UTF-8 mode)"),
+                .help(
+                    "Entry icons: auto, nerd (Nerd Font / eza-style), emoji (UTF-8), ascii ([D]/[C] tags), always, or never",
+                ),
             Arg::new("no-bars")
                 .long("no-bars")
                 .action(ArgAction::SetTrue)
@@ -259,7 +264,6 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     let limit = options.get_one::<usize>("limit").copied().unwrap_or(20);
     let metric = parse_metric(options.get_one::<String>("metric").map(String::as_str));
     let sort = parse_sort(options.get_one::<String>("sort").map(String::as_str));
-    let icons = parse_icon_mode(options.get_one::<String>("icons").map(String::as_str));
     let bars = !options.get_flag("no-bars");
 
     let stdout = io::stdout();
@@ -269,6 +273,11 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
         options.value_source("glyphs") == Some(ValueSource::DefaultValue),
         is_tty,
         zdirstat::util::terminal::supports_utf8(),
+    );
+    let icons = resolve_icon_mode(
+        options.get_one::<String>("icons").map(String::as_str),
+        glyphs,
+        is_tty,
     );
 
     let resolved_appearance = Appearance {
@@ -404,11 +413,12 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     };
 
     let palette = resolved_appearance.palette(&stdout);
-    let content = render_tree_styled(
+    let content = render_tree_styled_with_icons(
         &tree,
         render_options,
         |role| tree_role_style(palette, role),
         |color| tree_size_style(palette, color),
+        |color| palette.icon_anstyle(color),
     );
 
     let write_result = {
@@ -639,7 +649,42 @@ fn parse_icon_mode(value: Option<&str>) -> IconMode {
     match value {
         Some("always") => IconMode::Always,
         Some("never") => IconMode::Never,
+        Some("nerd") => IconMode::Nerd,
+        Some("emoji") => IconMode::Emoji,
+        Some("ascii") => IconMode::Ascii,
         _ => IconMode::Auto,
+    }
+}
+
+fn resolve_icon_mode(raw: Option<&str>, glyphs: Glyphs, is_tty: bool) -> IconMode {
+    resolve_icon_mode_with(
+        parse_icon_mode(raw),
+        glyphs,
+        zdirstat::util::terminal::configured_icon_style_env(),
+        zdirstat::util::terminal::prefers_nerd_font(is_tty),
+    )
+}
+
+fn resolve_icon_mode_with(
+    requested: IconMode,
+    glyphs: Glyphs,
+    configured_env: Option<IconStyle>,
+    prefers_nerd: bool,
+) -> IconMode {
+    match (requested, glyphs) {
+        (IconMode::Never, _) => IconMode::Never,
+        (IconMode::Nerd, _) => IconMode::Nerd,
+        (IconMode::Emoji, _) => IconMode::Emoji,
+        (IconMode::Ascii, _) => IconMode::Ascii,
+        (IconMode::Auto | IconMode::Always, Glyphs::Utf8) => match configured_env {
+            Some(IconStyle::Nerd) => IconMode::Nerd,
+            Some(IconStyle::Emoji) => IconMode::Emoji,
+            Some(IconStyle::Ascii) => IconMode::Ascii,
+            None if prefers_nerd => IconMode::Nerd,
+            None => IconMode::Emoji,
+        },
+        (IconMode::Auto, Glyphs::Ascii) => IconMode::Auto,
+        (IconMode::Always, Glyphs::Ascii) => IconMode::Always,
     }
 }
 
@@ -1143,6 +1188,9 @@ mod tests {
 
         for (raw, expected) in [
             ("auto", IconMode::Auto),
+            ("nerd", IconMode::Nerd),
+            ("emoji", IconMode::Emoji),
+            ("ascii", IconMode::Ascii),
             ("always", IconMode::Always),
             ("never", IconMode::Never),
         ] {
@@ -1156,8 +1204,56 @@ mod tests {
         }
         assert!(
             command()
-                .try_get_matches_from(["tree", "--icons", "emoji"])
+                .try_get_matches_from(["tree", "--icons", "invalid"])
                 .is_err()
+        );
+
+        // Effective IconMode resolution across explicit flags, env overrides, and TTY Nerd Font detection.
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Never, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            IconMode::Never
+        );
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Nerd, Glyphs::Utf8, Some(IconStyle::Emoji), false),
+            IconMode::Nerd
+        );
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Emoji, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            IconMode::Emoji
+        );
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Ascii, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            IconMode::Ascii
+        );
+        for auto_or_always in [IconMode::Auto, IconMode::Always] {
+            assert_eq!(
+                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Nerd), false),
+                IconMode::Nerd
+            );
+            assert_eq!(
+                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Emoji), true),
+                IconMode::Emoji
+            );
+            assert_eq!(
+                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Ascii), true),
+                IconMode::Ascii
+            );
+            assert_eq!(
+                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, None, true),
+                IconMode::Nerd
+            );
+            assert_eq!(
+                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, None, false),
+                IconMode::Emoji
+            );
+        }
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Auto, Glyphs::Ascii, Some(IconStyle::Nerd), true),
+            IconMode::Auto
+        );
+        assert_eq!(
+            resolve_icon_mode_with(IconMode::Always, Glyphs::Ascii, Some(IconStyle::Nerd), true),
+            IconMode::Always
         );
 
         for (raw, is_tty, supports_utf8, expected) in [
@@ -1442,40 +1538,44 @@ mod tests {
         for theme in [Theme::Dark, Theme::Light] {
             for depth in [ColorDepth::Ansi16, ColorDepth::TrueColor] {
                 let palette = TerminalPalette { theme, depth };
-                let rendered = render_tree_styled(
-                    &tree,
-                    RenderOptions {
-                        glyphs: Glyphs::Utf8,
-                        icons: IconMode::Auto,
-                        bars: true,
-                        width: Some(80),
-                        is_tty: true,
-                        probe_local: false,
-                    },
-                    |role| tree_role_style(palette, role),
-                    |color| tree_size_style(palette, color),
-                );
-                assert!(rendered.contains("\x1b["), "expected ANSI output");
-                for seq in rendered.split("\x1b[").skip(1) {
-                    let Some(end) = seq.find('m') else { continue };
-                    let params: Vec<&str> = seq[..end].split(';').collect();
-                    let mut idx = 0;
-                    while idx < params.len() {
-                        let code = params[idx];
-                        assert!(
-                            code != "48" && !matches!(code.parse::<u16>(), Ok(40..=47 | 100..=107)),
-                            "unexpected background SGR code {code:?} in ESC[{}m under {theme:?}/{depth:?}:\n{rendered}",
-                            &seq[..end]
-                        );
-                        if code == "38" {
-                            // Skip 38;5;N or 38;2;R;G;B payload tokens.
-                            idx += match params.get(idx + 1).copied() {
-                                Some("5") => 3,
-                                Some("2") => 5,
-                                _ => 1,
-                            };
-                        } else {
-                            idx += 1;
+                for icon_mode in [IconMode::Auto, IconMode::Nerd, IconMode::Ascii] {
+                    let rendered = render_tree_styled_with_icons(
+                        &tree,
+                        RenderOptions {
+                            glyphs: Glyphs::Utf8,
+                            icons: icon_mode,
+                            bars: true,
+                            width: Some(80),
+                            is_tty: true,
+                            probe_local: false,
+                        },
+                        |role| tree_role_style(palette, role),
+                        |color| tree_size_style(palette, color),
+                        |color| palette.icon_anstyle(color),
+                    );
+                    assert!(rendered.contains("\x1b["), "expected ANSI output");
+                    for seq in rendered.split("\x1b[").skip(1) {
+                        let Some(end) = seq.find('m') else { continue };
+                        let params: Vec<&str> = seq[..end].split(';').collect();
+                        let mut idx = 0;
+                        while idx < params.len() {
+                            let code = params[idx];
+                            assert!(
+                                code != "48"
+                                    && !matches!(code.parse::<u16>(), Ok(40..=47 | 100..=107)),
+                                "unexpected background SGR code {code:?} in ESC[{}m under {theme:?}/{depth:?}/{icon_mode:?}:\n{rendered}",
+                                &seq[..end]
+                            );
+                            if code == "38" {
+                                // Skip 38;5;N or 38;2;R;G;B payload tokens.
+                                idx += match params.get(idx + 1).copied() {
+                                    Some("5") => 3,
+                                    Some("2") => 5,
+                                    _ => 1,
+                                };
+                            } else {
+                                idx += 1;
+                            }
                         }
                     }
                 }

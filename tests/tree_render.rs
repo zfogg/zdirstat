@@ -21,6 +21,7 @@ use zdirstat::{
     tree::{
         IconMode, IndexReadTreeSource, RenderOptions, SnapshotTreeSource, TreeOptions, TreeSort,
         build_snapshot_tree, build_tree, render_tree, render_tree_styled,
+        render_tree_styled_with_icons,
     },
 };
 
@@ -490,8 +491,15 @@ fn utf8_vs_ascii_icons_connectors_bars_truncation_and_local_magic_probe() {
             || find_line(&utf8_never, "main.rs").ends_with("└── main.rs")
     );
 
-    // --- ASCII + Auto, Always, Never ---
-    for icons in [IconMode::Auto, IconMode::Always, IconMode::Never] {
+    // --- ASCII + Auto, Always, Never, Nerd, Emoji, Ascii ---
+    for icons in [
+        IconMode::Auto,
+        IconMode::Always,
+        IconMode::Never,
+        IconMode::Nerd,
+        IconMode::Emoji,
+        IconMode::Ascii,
+    ] {
         let ascii = render_tree(
             &tree,
             RenderOptions {
@@ -534,7 +542,7 @@ fn utf8_vs_ascii_icons_connectors_bars_truncation_and_local_magic_probe() {
         );
 
         match icons {
-            IconMode::Always => {
+            IconMode::Always | IconMode::Nerd | IconMode::Emoji | IconMode::Ascii => {
                 assert!(find_line(&ascii, "project/").ends_with("[D] project/"));
                 assert!(find_line(&ascii, "src/").ends_with("[D] src/"));
                 assert!(find_line(&ascii, "main.rs").ends_with("[C] main.rs"));
@@ -1313,9 +1321,15 @@ fn tty_header_truncation_and_symlink_indicator_symmetry() {
     for (glyphs, icons, expected_tail) in [
         (Glyphs::Utf8, IconMode::Auto, "🔗 current_link"),
         (Glyphs::Utf8, IconMode::Always, "🔗 current_link"),
+        (Glyphs::Utf8, IconMode::Emoji, "🔗 current_link"),
+        (Glyphs::Utf8, IconMode::Nerd, "\u{f0c1} current_link"),
+        (Glyphs::Utf8, IconMode::Ascii, "[L] current_link"),
         (Glyphs::Utf8, IconMode::Never, "└── current_link@"),
         (Glyphs::Ascii, IconMode::Auto, "`-- current_link@"),
         (Glyphs::Ascii, IconMode::Always, "[L] current_link"),
+        (Glyphs::Ascii, IconMode::Nerd, "[L] current_link"),
+        (Glyphs::Ascii, IconMode::Emoji, "[L] current_link"),
+        (Glyphs::Ascii, IconMode::Ascii, "[L] current_link"),
         (Glyphs::Ascii, IconMode::Never, "`-- current_link@"),
     ] {
         let out = render_tree(
@@ -1338,4 +1352,296 @@ fn tty_header_truncation_and_symlink_indicator_symmetry() {
             "({glyphs:?}, {icons:?}) expected tail {expected_tail:?}, got {link_line:?}"
         );
     }
+}
+
+// ============================================================================
+// 7. Nerd Font, Emoji, and ASCII tag icon modes + palette fg icon colors
+// ============================================================================
+
+fn assert_no_bg_sgr_codes(rendered: &str) {
+    for seq in rendered.split("\x1b[").skip(1) {
+        let Some(end) = seq.find('m') else { continue };
+        let params: Vec<&str> = seq[..end].split(';').collect();
+        let mut idx = 0;
+        while idx < params.len() {
+            let code = params[idx];
+            assert!(
+                code != "48" && !matches!(code.parse::<u16>(), Ok(40..=47 | 100..=107)),
+                "unexpected background SGR code {code:?} in ESC[{}m:\n{rendered}",
+                &seq[..end]
+            );
+            if code == "38" {
+                idx += match params.get(idx + 1).copied() {
+                    Some("5") => 3,
+                    Some("2") => 5,
+                    _ => 1,
+                };
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn nerd_emoji_and_ascii_icon_modes_with_palette_colors_and_probing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap().join("eza_demo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+
+    fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(root.join("src/main.rs"), vec![b'r'; 4_000]).unwrap();
+    fs::write(root.join("Cargo.toml"), vec![b'c'; 3_000]).unwrap();
+    fs::write(root.join("Dockerfile"), vec![b'd'; 2_500]).unwrap();
+    fs::write(root.join("notes.md"), vec![b'm'; 2_000]).unwrap();
+    fs::write(root.join("logo.png"), {
+        let mut buf = VALID_PNG_HEADER.to_vec();
+        buf.resize(1_500, 0);
+        buf
+    })
+    .unwrap();
+    fs::write(root.join("release.tar.gz"), vec![b'z'; 1_200]).unwrap();
+
+    // Extensionless file containing PNG magic bytes for probe_local verification.
+    let mut magic_png = VALID_PNG_HEADER.to_vec();
+    magic_png.resize(900, 0);
+    fs::write(root.join("mystery_image"), &magic_png).unwrap();
+
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let tree = build_snapshot_tree(
+        &snapshot,
+        TreeOptions {
+            max_depth: 3,
+            limit: 30,
+            sort: TreeSort::Size,
+            metric: ByteMetric::Apparent,
+        },
+    )
+    .unwrap();
+
+    // --- IconMode::Nerd with probe_local: true ---
+    let nerd_probed = render_tree(
+        &tree,
+        RenderOptions {
+            glyphs: Glyphs::Utf8,
+            icons: IconMode::Nerd,
+            bars: true,
+            width: Some(95),
+            is_tty: false,
+            probe_local: true,
+        },
+    );
+    assert_no_raw_controls(&nerd_probed);
+    assert!(
+        find_line(&nerd_probed, "eza_demo/").contains("\u{f115} eza_demo/"),
+        "expected open folder icon on root:\n{nerd_probed}"
+    );
+    assert!(
+        find_line(&nerd_probed, ".git/").contains("\u{e5fb} .git/"),
+        "expected .git special directory icon:\n{nerd_probed}"
+    );
+    assert!(
+        find_line(&nerd_probed, "src/").contains("\u{f08de} src/"),
+        "expected src special directory icon:\n{nerd_probed}"
+    );
+    assert!(
+        find_line(&nerd_probed, "empty_dir/").contains("\u{e5ff} empty_dir/"),
+        "expected collapsed generic folder icon:\n{nerd_probed}"
+    );
+    assert!(find_line(&nerd_probed, "Cargo.toml").contains("\u{e68b} Cargo.toml"));
+    assert!(find_line(&nerd_probed, "Dockerfile").contains("\u{e650} Dockerfile"));
+    assert!(find_line(&nerd_probed, "main.rs").contains("\u{e68b} main.rs"));
+    assert!(find_line(&nerd_probed, "notes.md").contains("\u{f48a} notes.md"));
+    assert!(find_line(&nerd_probed, "logo.png").contains("\u{f1c5} logo.png"));
+    assert!(find_line(&nerd_probed, "release.tar.gz").contains("\u{f410} release.tar.gz"));
+    assert!(
+        find_line(&nerd_probed, "mystery_image").contains("\u{f1c5} mystery_image"),
+        "expected magic-probed PNG Nerd Font icon (\\u{{f1c5}}) on extensionless file:\n{nerd_probed}"
+    );
+
+    // --- IconMode::Nerd with probe_local: false keeps fallback file icon ---
+    let nerd_no_probe = render_tree(
+        &tree,
+        RenderOptions {
+            glyphs: Glyphs::Utf8,
+            icons: IconMode::Nerd,
+            bars: true,
+            width: Some(95),
+            is_tty: false,
+            probe_local: false,
+        },
+    );
+    assert!(
+        find_line(&nerd_no_probe, "mystery_image").contains("\u{f15b} mystery_image"),
+        "expected generic file Nerd icon without probing:\n{nerd_no_probe}"
+    );
+
+    // --- Styled Nerd icons via render_tree_styled_with_icons + palette.icon_anstyle ---
+    let nerd_opts = RenderOptions {
+        glyphs: Glyphs::Utf8,
+        icons: IconMode::Nerd,
+        bars: true,
+        width: Some(95),
+        is_tty: false,
+        probe_local: true,
+    };
+    let dark_tc = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    let light_tc = TerminalPalette {
+        theme: Theme::Light,
+        depth: ColorDepth::TrueColor,
+    };
+    let dark_styled = render_tree_styled_with_icons(
+        &tree,
+        nerd_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+        |color| dark_tc.icon_anstyle(color),
+    );
+    let light_styled = render_tree_styled_with_icons(
+        &tree,
+        nerd_opts,
+        |role| light_tc.anstyle(role).bg_color(None),
+        |color| light_tc.size_anstyle(color).bg_color(None),
+        |color| light_tc.icon_anstyle(color),
+    );
+    assert!(dark_styled.contains("\x1b["));
+    assert!(light_styled.contains("\x1b["));
+    assert_no_bg_sgr_codes(&dark_styled);
+    assert_no_bg_sgr_codes(&light_styled);
+    assert_ne!(dark_styled, light_styled);
+    assert_eq!(strip_ansi(&dark_styled), nerd_probed);
+    assert_eq!(strip_ansi(&light_styled), nerd_probed);
+
+    // Verify icon glyph itself gets foreground ANSI styling + immediate reset before the space.
+    let dark_rs_line = find_line(&dark_styled, "main.rs");
+    assert!(
+        dark_rs_line.contains("\u{e68b}\x1b[0m main.rs"),
+        "expected ANSI fg reset right after Nerd icon glyph: {dark_rs_line:?}"
+    );
+    let dark_no_icon_color = render_tree_styled(
+        &tree,
+        nerd_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+    );
+    assert_ne!(
+        dark_styled, dark_no_icon_color,
+        "render_tree_styled_with_icons must apply icon_anstyle fg colors"
+    );
+    assert_eq!(strip_ansi(&dark_no_icon_color), nerd_probed);
+
+    // Monochrome emits zero escapes.
+    let mono = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mono_nerd = render_tree_styled_with_icons(
+        &tree,
+        nerd_opts,
+        |role| mono.anstyle(role),
+        |color| mono.size_anstyle(color),
+        |color| mono.icon_anstyle(color),
+    );
+    assert!(!mono_nerd.contains("\x1b["));
+    assert_eq!(mono_nerd, nerd_probed);
+
+    // TTY clipping with Nerd icons + ANSI fg color resets cleanly within width - 1.
+    let nerd_tty_opts = RenderOptions {
+        glyphs: Glyphs::Utf8,
+        icons: IconMode::Nerd,
+        bars: true,
+        width: Some(45),
+        is_tty: true,
+        probe_local: true,
+    };
+    let nerd_tty_plain = render_tree(&tree, nerd_tty_opts);
+    let nerd_tty_styled = render_tree_styled_with_icons(
+        &tree,
+        nerd_tty_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+        |color| dark_tc.icon_anstyle(color),
+    );
+    assert_no_bg_sgr_codes(&nerd_tty_styled);
+    assert_eq!(strip_ansi(&nerd_tty_styled), nerd_tty_plain);
+    for line in nerd_tty_styled.lines() {
+        let stripped = strip_ansi(line);
+        assert!(
+            UnicodeWidthStr::width(stripped.as_str()) <= 44,
+            "clipped Nerd line exceeded 44 cols: {stripped:?}"
+        );
+        if let Some(last_esc) = line.rfind("\x1b[") {
+            assert!(
+                line[last_esc..].starts_with("\x1b[0m"),
+                "unclosed ANSI escape on clipped Nerd line: {line:?}"
+            );
+        }
+    }
+
+    // --- IconMode::Emoji keeps emojis unstyled (emojis bring their own color) ---
+    let emoji_opts = RenderOptions {
+        glyphs: Glyphs::Utf8,
+        icons: IconMode::Emoji,
+        bars: true,
+        width: Some(95),
+        is_tty: false,
+        probe_local: true,
+    };
+    let emoji_plain = render_tree(&tree, emoji_opts);
+    let emoji_styled = render_tree_styled_with_icons(
+        &tree,
+        emoji_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+        |color| dark_tc.icon_anstyle(color),
+    );
+    let emoji_no_icon_color = render_tree_styled(
+        &tree,
+        emoji_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+    );
+    assert_eq!(strip_ansi(&emoji_styled), emoji_plain);
+    assert_eq!(
+        emoji_styled, emoji_no_icon_color,
+        "emoji icons should stay plain rather than applying icon fg ANSI escapes"
+    );
+    assert!(find_line(&emoji_plain, "main.rs").contains("📜 main.rs"));
+    assert!(find_line(&emoji_plain, "mystery_image").contains("📷 mystery_image"));
+
+    // --- IconMode::Ascii in UTF-8 mode uses ASCII tags with fg color + UTF-8 connectors ---
+    let ascii_tag_opts = RenderOptions {
+        glyphs: Glyphs::Utf8,
+        icons: IconMode::Ascii,
+        bars: true,
+        width: Some(95),
+        is_tty: false,
+        probe_local: true,
+    };
+    let ascii_tag_plain = render_tree(&tree, ascii_tag_opts);
+    let ascii_tag_styled = render_tree_styled_with_icons(
+        &tree,
+        ascii_tag_opts,
+        |role| dark_tc.anstyle(role).bg_color(None),
+        |color| dark_tc.size_anstyle(color).bg_color(None),
+        |color| dark_tc.icon_anstyle(color),
+    );
+    assert_no_bg_sgr_codes(&ascii_tag_styled);
+    assert_eq!(strip_ansi(&ascii_tag_styled), ascii_tag_plain);
+    assert!(ascii_tag_plain.contains("├── "));
+    assert!(find_line(&ascii_tag_plain, "src/").contains("[D] src/"));
+    assert!(find_line(&ascii_tag_plain, "main.rs").contains("[C] main.rs"));
+    assert!(find_line(&ascii_tag_plain, "mystery_image").contains("[I] mystery_image"));
+    assert!(find_line(&ascii_tag_plain, "release.tar.gz").contains("[Z] release.tar.gz"));
+    assert!(find_line(&ascii_tag_plain, "Cargo.toml").contains("[G] Cargo.toml"));
+    assert!(
+        find_line(&ascii_tag_styled, "main.rs").contains("[C]\x1b[0m main.rs"),
+        "expected colored ASCII tag with reset: {:?}",
+        find_line(&ascii_tag_styled, "main.rs")
+    );
 }

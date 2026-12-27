@@ -55,6 +55,10 @@ fn binary(cwd: &Path) -> Command {
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE")
+        .env_remove("ZDIRSTAT_ICONS")
+        .env_remove("EZA_ICONS_AUTO")
+        .env_remove("NERD_FONT")
+        .env_remove("TERM_PROGRAM")
         .env_remove("NO_COLOR")
         .env_remove("WT_SESSION")
         .env_remove("TERM")
@@ -2529,6 +2533,271 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
     assert!(!stdout_str(&ascii_no_bars).contains("############"));
     assert!(!stdout_str(&ascii_no_bars).contains("------------"));
     assert!(stdout_str(&ascii_no_bars).contains("sparse.bin"));
+}
+
+fn assert_no_bg_sgr_codes(rendered: &str) {
+    for seq in rendered.split("\x1b[").skip(1) {
+        let Some(end) = seq.find('m') else { continue };
+        let params: Vec<&str> = seq[..end].split(';').collect();
+        let mut idx = 0;
+        while idx < params.len() {
+            let code = params[idx];
+            assert!(
+                code != "48" && !matches!(code.parse::<u16>(), Ok(40..=47 | 100..=107)),
+                "unexpected background SGR code {code:?} in ESC[{}m:\n{rendered}",
+                &seq[..end]
+            );
+            if code == "38" {
+                idx += match params.get(idx + 1).copied() {
+                    Some("5") => 3,
+                    Some("2") => 5,
+                    _ => 1,
+                };
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    let raw_root = temp.path().join("repo_demo");
+    fs::create_dir_all(raw_root.join(".git")).unwrap();
+    fs::create_dir_all(raw_root.join("src")).unwrap();
+    fs::create_dir_all(raw_root.join("empty_dir")).unwrap();
+
+    write_sized_file(&raw_root.join(".git/HEAD"), 64, b'g', day_time(10)).unwrap();
+    write_sized_file(&raw_root.join("src/main.rs"), 8_192, b'r', day_time(20)).unwrap();
+    write_sized_file(&raw_root.join("Cargo.toml"), 6_144, b'c', day_time(30)).unwrap();
+    write_sized_file(&raw_root.join("Dockerfile"), 5_120, b'd', day_time(35)).unwrap();
+    write_sized_file(&raw_root.join("notes.md"), 4_096, b'm', day_time(40)).unwrap();
+    write_png_file(&raw_root.join("logo.png"), 3_072, day_time(45)).unwrap();
+    write_sized_file(&raw_root.join("release.tar.gz"), 2_048, b'z', day_time(50)).unwrap();
+    write_png_file(&raw_root.join("magic_img"), 1_536, day_time(55)).unwrap();
+    let root = dunce::canonicalize(&raw_root).unwrap();
+
+    // --- `--icons nerd` in UTF-8 mode ---
+    let nerd_out = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--icons",
+            "nerd",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ],
+        &root,
+    );
+    assert_success(&nerd_out);
+    let nerd_plain = stdout_str(&nerd_out);
+    assert_plain(&nerd_plain, false);
+    assert!(find_line(&nerd_plain, "repo_demo/").contains("\u{f115} repo_demo/"));
+    assert!(find_line(&nerd_plain, ".git/").contains("\u{e5fb} .git/"));
+    assert!(find_line(&nerd_plain, "src/").contains("\u{f08de} src/"));
+    assert!(find_line(&nerd_plain, "empty_dir/").contains("\u{e5ff} empty_dir/"));
+    assert!(find_line(&nerd_plain, "main.rs").contains("\u{e68b} main.rs"));
+    assert!(find_line(&nerd_plain, "Cargo.toml").contains("\u{e68b} Cargo.toml"));
+    assert!(find_line(&nerd_plain, "Dockerfile").contains("\u{e650} Dockerfile"));
+    assert!(find_line(&nerd_plain, "notes.md").contains("\u{f48a} notes.md"));
+    assert!(find_line(&nerd_plain, "logo.png").contains("\u{f1c5} logo.png"));
+    assert!(find_line(&nerd_plain, "release.tar.gz").contains("\u{f410} release.tar.gz"));
+    assert!(
+        find_line(&nerd_plain, "magic_img").contains("\u{f1c5} magic_img"),
+        "expected magic-probed PNG Nerd icon on extensionless file:\n{nerd_plain}"
+    );
+
+    // --- `--icons emoji` overrides ZDIRSTAT_ICONS=nerd ---
+    let emoji_out = binary(cwd)
+        .env("ZDIRSTAT_ICONS", "nerd")
+        .args([
+            "tree",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--icons",
+            "emoji",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_success(&emoji_out);
+    let emoji_text = stdout_str(&emoji_out);
+    assert_plain(&emoji_text, false);
+    assert!(find_line(&emoji_text, "src/").contains("📂 src/"));
+    assert!(find_line(&emoji_text, "main.rs").contains("📜 main.rs"));
+    assert!(find_line(&emoji_text, "magic_img").contains("📷 magic_img"));
+    assert!(!emoji_text.contains('\u{e68b}') && !emoji_text.contains('\u{f1c5}'));
+
+    // --- `--icons ascii` in UTF-8 mode uses UTF-8 connectors + ASCII tags ---
+    let ascii_tag_out = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--icons",
+            "ascii",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ],
+        &root,
+    );
+    assert_success(&ascii_tag_out);
+    let ascii_tag_text = stdout_str(&ascii_tag_out);
+    assert_plain(&ascii_tag_text, false);
+    assert!(ascii_tag_text.contains("├── ") && ascii_tag_text.contains("└── "));
+    assert!(find_line(&ascii_tag_text, "src/").contains("[D] src/"));
+    assert!(find_line(&ascii_tag_text, "main.rs").contains("[C] main.rs"));
+    assert!(find_line(&ascii_tag_text, "Cargo.toml").contains("[G] Cargo.toml"));
+    assert!(find_line(&ascii_tag_text, "notes.md").contains("[T] notes.md"));
+    assert!(find_line(&ascii_tag_text, "release.tar.gz").contains("[Z] release.tar.gz"));
+    assert!(find_line(&ascii_tag_text, "magic_img").contains("[I] magic_img"));
+
+    // --- `--icons nerd --color always --colorscheme dark|light`: distinct fg ANSI, ZERO bg SGR ---
+    let mut styled_outputs = Vec::new();
+    for scheme in ["dark", "light"] {
+        let out = run_tree_with_path(
+            cwd,
+            &[
+                "--indexed=false",
+                "--scan-method",
+                "walk",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                "utf8",
+                "--icons",
+                "nerd",
+                "--color",
+                "always",
+                "--colorscheme",
+                scheme,
+                "--depth",
+                "3",
+                "--limit",
+                "50",
+            ],
+            &root,
+        );
+        assert_success(&out);
+        let text = stdout_str(&out);
+        assert!(text.contains("\x1b["), "expected ANSI output for {scheme}");
+        assert_no_bg_sgr_codes(&text);
+        assert_eq!(
+            strip_ansi(&text),
+            nerd_plain,
+            "stripped ANSI output must match plain --icons nerd for {scheme}"
+        );
+        assert!(
+            find_line(&text, "main.rs").contains("\u{e68b}\x1b[0m main.rs"),
+            "expected Nerd icon ANSI fg reset for {scheme}: {:?}",
+            find_line(&text, "main.rs")
+        );
+        styled_outputs.push(text);
+    }
+    assert_ne!(
+        styled_outputs[0], styled_outputs[1],
+        "dark and light --icons nerd colorschemes must differ"
+    );
+
+    // --- `--glyphs ascii --icons nerd`: strictly pure ASCII fallback with tags ---
+    let ascii_fallback = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "ascii",
+            "--icons",
+            "nerd",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ],
+        &root,
+    );
+    assert_success(&ascii_fallback);
+    let ascii_fallback_text = stdout_str(&ascii_fallback);
+    assert_plain(&ascii_fallback_text, true);
+    assert!(find_line(&ascii_fallback_text, "src/").contains("[D] src/"));
+    assert!(find_line(&ascii_fallback_text, "main.rs").contains("[C] main.rs"));
+    assert!(find_line(&ascii_fallback_text, "magic_img").contains("[I] magic_img"));
+    assert!(find_line(&ascii_fallback_text, "release.tar.gz").contains("[Z] release.tar.gz"));
+
+    // --- `ZDIRSTAT_ICONS=nerd` selects Nerd Font icons under default `--icons auto` ---
+    let env_nerd = binary(cwd)
+        .env("ZDIRSTAT_ICONS", "nerd")
+        .args([
+            "tree",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_success(&env_nerd);
+    assert_eq!(stdout_str(&env_nerd), nerd_plain);
+
+    // --- `ZDIRSTAT_ICONS=ascii` selects ASCII tags under default `--icons auto` ---
+    let env_ascii = binary(cwd)
+        .env("ZDIRSTAT_ICONS", "ascii")
+        .args([
+            "tree",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--depth",
+            "3",
+            "--limit",
+            "50",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_success(&env_ascii);
+    assert_eq!(stdout_str(&env_ascii), ascii_tag_text);
 }
 
 #[test]
