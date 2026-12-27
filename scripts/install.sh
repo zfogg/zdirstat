@@ -13,7 +13,7 @@ Usage: install.sh [--prefix=DIR] [--destdir=DIR] [--binary=PATH]
                   [--service=system|user] [--name=NAME]
 
 Installs the zdirstat binary into <PREFIX>/bin/zdirstat and, on Linux, installs
-reference systemd unit files into <PREFIX>/lib/systemd/{system,user}/.
+reference systemd unit files into <PREFIX>/share/doc/zdirstat/systemd/.
 
 Options:
   --prefix=DIR, --prefix DIR    Install prefix (env: PREFIX, default: /usr/local)
@@ -87,21 +87,20 @@ if [ -n "$service_scope" ]; then
         system|user) ;;
         *) die "Invalid --service scope: $service_scope (expected system or user)" ;;
     esac
+    [ -z "$destdir" ] || die "--service cannot be combined with DESTDIR."
 fi
 
 prefix_clean=${prefix%/}
 destdir_clean=${destdir%/}
 install_root="${destdir_clean}${prefix_clean}"
 bindir="${install_root}/bin"
-systemd_system_dir="${install_root}/lib/systemd/system"
-systemd_user_dir="${install_root}/lib/systemd/user"
+systemd_ref_dir="${install_root}/share/doc/zdirstat/systemd"
 target_binary="${bindir}/zdirstat"
-target_system_unit="${systemd_system_dir}/zdirstat.service"
-target_user_unit="${systemd_user_dir}/zdirstat.service"
+target_system_unit="${systemd_ref_dir}/zdirstat.service"
+target_user_unit="${systemd_ref_dir}/zdirstat-user.service"
 
 if [ "$uninstall" -eq 1 ]; then
     if [ -n "$service_scope" ]; then
-        [ -z "$destdir" ] || die "--service cannot be combined with DESTDIR."
         set -- "$script_dir/service.sh" --remove --scope="$service_scope" --name="$name" --prefix="$prefix"
         if [ -x "$target_binary" ]; then
             set -- "$@" --control-binary="$target_binary"
@@ -116,7 +115,7 @@ if [ "$uninstall" -eq 1 ]; then
             removed=1
         fi
     done
-    for dir in "$systemd_system_dir" "$systemd_user_dir" "${install_root}/lib/systemd"; do
+    for dir in "$systemd_ref_dir" "${install_root}/share/doc/zdirstat"; do
         if [ -d "$dir" ]; then
             rmdir "$dir" 2>/dev/null || true
         fi
@@ -153,8 +152,8 @@ if [ "$(uname -s)" = Linux ]; then
     src_system_unit="$repo_root/service/systemd/zdirstat.service"
     src_user_unit="$repo_root/service/systemd/zdirstat-user.service"
     if [ -f "$src_system_unit" ]; then
-        mkdir -p "$systemd_system_dir"
-        tmp=$(mktemp "$systemd_system_dir/.zdirstat.XXXXXXXX")
+        mkdir -p "$systemd_ref_dir"
+        tmp=$(mktemp "$systemd_ref_dir/.zdirstat.XXXXXXXX")
         trap 'rm -f -- "$tmp"' EXIT
         sed "s|/usr/local/lib/zdirstat|${prefix_clean}/lib/zdirstat|g" "$src_system_unit" > "$tmp"
         chmod 644 "$tmp"
@@ -163,8 +162,8 @@ if [ "$(uname -s)" = Linux ]; then
         printf 'Installed %s\n' "$target_system_unit"
     fi
     if [ -f "$src_user_unit" ]; then
-        mkdir -p "$systemd_user_dir"
-        tmp=$(mktemp "$systemd_user_dir/.zdirstat.XXXXXXXX")
+        mkdir -p "$systemd_ref_dir"
+        tmp=$(mktemp "$systemd_ref_dir/.zdirstat.XXXXXXXX")
         trap 'rm -f -- "$tmp"' EXIT
         cp -- "$src_user_unit" "$tmp"
         chmod 644 "$tmp"
@@ -175,7 +174,6 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 
 if [ -n "$service_scope" ]; then
-    [ -z "$destdir" ] || die "--service cannot be combined with DESTDIR."
     set -- "$script_dir/service.sh" --install="$service_scope" --name="$name" --prefix="$prefix" --binary="$target_binary"
     if [ -n "$run_as" ]; then
         set -- "$@" --run-as="$run_as"

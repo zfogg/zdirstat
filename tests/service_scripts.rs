@@ -997,16 +997,15 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
     );
     assert!(arg_prefix.join("bin/zdirstat").is_file());
     if cfg!(target_os = "linux") {
-        let unit =
-            fs::read_to_string(arg_prefix.join("lib/systemd/system/zdirstat.service")).unwrap();
+        let ref_dir = arg_prefix.join("share/doc/zdirstat/systemd");
+        let unit = fs::read_to_string(ref_dir.join("zdirstat.service")).unwrap();
         assert!(unit.contains(&format!("{}/lib/zdirstat", arg_prefix.display())));
         assert!(unit.contains("CPUQuota=20%"));
         assert!(unit.contains("CPUSchedulingPolicy=idle"));
-        assert!(
-            arg_prefix
-                .join("lib/systemd/user/zdirstat.service")
-                .is_file()
-        );
+        assert!(ref_dir.join("zdirstat-user.service").is_file());
+        // Plain installs must not publish active units into systemd search paths.
+        assert!(!arg_prefix.join("lib/systemd").exists());
+        assert!(!arg_prefix.join("share/systemd").exists());
     }
     let uninstall = Command::new("sh")
         .arg(root.join("scripts/uninstall.sh"))
@@ -1020,16 +1019,7 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
         String::from_utf8_lossy(&uninstall.stderr)
     );
     assert!(!arg_prefix.join("bin/zdirstat").exists());
-    assert!(
-        !arg_prefix
-            .join("lib/systemd/system/zdirstat.service")
-            .exists()
-    );
-    assert!(
-        !arg_prefix
-            .join("lib/systemd/user/zdirstat.service")
-            .exists()
-    );
+    assert!(!arg_prefix.join("share/doc/zdirstat").exists());
 
     // 2. PREFIX environment variable
     let env_prefix = temporary.path().join("env-prefix");
@@ -1057,6 +1047,86 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
         String::from_utf8_lossy(&uninstall_env.stderr)
     );
     assert!(!env_prefix.join("bin/zdirstat").exists());
+
+    // 3. DESTDIR stages files without leaking DESTDIR into reference units
+    let stage_destdir = temporary.path().join("destdir");
+    let stage_install = Command::new("sh")
+        .arg(root.join("scripts/install.sh"))
+        .arg("--prefix=/usr")
+        .arg(format!("--destdir={}", stage_destdir.display()))
+        .arg(format!("--binary={}", binary.display()))
+        .output()
+        .unwrap();
+    assert!(
+        stage_install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stage_install.stderr)
+    );
+    assert!(stage_destdir.join("usr/bin/zdirstat").is_file());
+    if cfg!(target_os = "linux") {
+        let unit = fs::read_to_string(
+            stage_destdir.join("usr/share/doc/zdirstat/systemd/zdirstat.service"),
+        )
+        .unwrap();
+        assert!(unit.contains("ExecStart=/usr/lib/zdirstat/zdirstat/zdirstat "));
+        assert!(!unit.contains(&stage_destdir.display().to_string()));
+        assert!(!stage_destdir.join("usr/lib/systemd").exists());
+        assert!(!stage_destdir.join("usr/share/systemd").exists());
+    }
+
+    // 4. --service + DESTDIR is rejected before copying or removing anything
+    for (label, use_env, extra_args) in [
+        ("install --destdir", false, vec!["--service=user"]),
+        ("install DESTDIR env", true, vec!["--service=system"]),
+        (
+            "uninstall --destdir",
+            false,
+            vec!["--uninstall", "--service=user"],
+        ),
+    ] {
+        let rejected_destdir = temporary
+            .path()
+            .join(format!("rejected-{}", label.replace(' ', "-")));
+        let sentinel = rejected_destdir.join("usr/local/bin/zdirstat");
+        let is_uninstall = extra_args.contains(&"--uninstall");
+        if is_uninstall {
+            fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+            fs::write(&sentinel, b"existing").unwrap();
+        }
+        let mut command = Command::new("sh");
+        command
+            .arg(root.join("scripts/install.sh"))
+            .arg("--prefix=/usr/local")
+            .arg(format!("--binary={}", binary.display()))
+            .args(&extra_args);
+        if use_env {
+            command.env("DESTDIR", &rejected_destdir);
+        } else {
+            command.arg(format!("--destdir={}", rejected_destdir.display()));
+        }
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "{label} should fail when combining --service with DESTDIR"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--service cannot be combined with DESTDIR"),
+            "{label}: unexpected stderr: {stderr}"
+        );
+        if is_uninstall {
+            assert_eq!(
+                fs::read(&sentinel).unwrap(),
+                b"existing",
+                "{label}: existing staged file should not be removed"
+            );
+        } else {
+            assert!(
+                !rejected_destdir.exists(),
+                "{label}: DESTDIR should not be created or written to"
+            );
+        }
+    }
 }
 
 mod extensive {
