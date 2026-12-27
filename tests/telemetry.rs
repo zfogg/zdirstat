@@ -145,7 +145,9 @@ fn clear_otel(command: &mut Command) {
 
 fn cli(root: &Path) -> Command {
     let mut command = zdirstat();
-    command.arg("--color=never").arg(root);
+    command
+        .args(["--color=never", "--indexed=false", "--scan-method", "walk"])
+        .arg(root);
     command
 }
 
@@ -371,9 +373,10 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join(PRIVATE), b"data").unwrap();
     let collector = Collector::start();
-    let mut command = cli(root.path());
+    let mut command = zdirstat();
     command
-        .args(["--indexed=false", "--scan-method", "mft"])
+        .args(["--color=never", "--indexed=false", "--scan-method", "mft"])
+        .arg(root.path())
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url);
     let output = run(&mut command);
     assert!(
