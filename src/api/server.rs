@@ -1591,6 +1591,8 @@ impl Api {
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/scoped-snapshot", post(scoped_snapshot))
             .route("/v1/query", post(query))
+            .route("/v1/root-query", post(root_query))
+            .route("/v1/index-report", post(index_report))
             .route("/v2/freshness/start", post(freshness_start))
             .route("/v2/freshness/step", post(freshness_step))
             .route("/v2/freshness/close", post(freshness_close))
@@ -3552,52 +3554,96 @@ async fn query(
             if read.root_revision(&root)? == Revision(0) {
                 return Err(Failure::MissingRoot);
             }
-            let mut next = None;
-            let entries = match query {
-                Query::Entry { id } => read.entry(&root, id)?.into_iter().collect(),
-                Query::ByPath { path } => {
-                    let path = report::scope_in_root(&path, &root).unwrap_or(path);
-                    read.by_path(&root, &path)?.into_iter().collect()
-                }
-                Query::Ancestry { id } => read.ancestry(&root, id)?,
-                Query::Page {
-                    after,
-                    limit,
-                    filter,
-                } => {
-                    if !(1..=MAX_QUERY_PAGE).contains(&limit) {
-                        return Err(Failure::BadRequest);
-                    }
-                    let mut entries = match filter {
-                        PageFilter::All => read.entries_after(&root, after, limit + 1)?,
-                        PageFilter::Children { directory } => {
-                            read.children_after(&root, directory, after, limit + 1)?
-                        }
-                        PageFilter::NoExtension => {
-                            read.entries_by_extension(&root, None, after, limit + 1)?
-                        }
-                        PageFilter::Extension { suffix } => read.entries_by_extension(
-                            &root,
-                            Some(suffix.as_os_str()),
-                            after,
-                            limit + 1,
-                        )?,
-                    };
-                    if entries.len() > limit as usize {
-                        entries.pop();
-                        next = entries.last().map(|entry| entry.entry.id);
-                    }
-                    entries
-                }
-            };
-            Ok(QueryResult {
+            execute_query(&read, &root, query)
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn index_report(
+    State(api): State<Api>,
+    request: Result<Json<super::IndexReportRequest>, JsonRejection>,
+) -> Result<Json<super::IndexReport>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let result = api
+        .read(move |read| {
+            let root = indexed_root(&read, &request.root)?;
+            if request.revision == Revision(0) || read.root_revision(&root)? != request.revision {
+                return Err(Failure::Changed);
+            }
+            let (times, issues) = read.snapshot_report(&root)?.ok_or(Failure::MissingRoot)?;
+            Ok(super::IndexReport {
                 watermark: read.watermark(),
-                entries,
-                next,
+                times,
+                issues,
             })
         })
         .await?;
     Ok(Json(result))
+}
+
+async fn root_query(
+    State(api): State<Api>,
+    request: Result<Json<super::RootQueryRequest>, JsonRejection>,
+) -> Result<Json<QueryResult>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let result = api
+        .read(move |read| {
+            let root = indexed_root(&read, &request.root)?;
+            if request.revision == Revision(0) || read.root_revision(&root)? != request.revision {
+                return Err(Failure::Changed);
+            }
+            execute_query(&read, &root, request.query)
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+fn execute_query(
+    read: &Read,
+    root: &std::path::Path,
+    query: Query,
+) -> Result<QueryResult, Failure> {
+    let mut next = None;
+    let entries = match query {
+        Query::Entry { id } => read.entry(root, id)?.into_iter().collect(),
+        Query::ByPath { path } => {
+            let path = report::scope_in_root(&path, root).unwrap_or(path);
+            read.by_path(root, &path)?.into_iter().collect()
+        }
+        Query::Ancestry { id } => read.ancestry(root, id)?,
+        Query::Page {
+            after,
+            limit,
+            filter,
+        } => {
+            if !(1..=MAX_QUERY_PAGE).contains(&limit) {
+                return Err(Failure::BadRequest);
+            }
+            let mut entries = match filter {
+                PageFilter::All => read.entries_after(root, after, limit + 1)?,
+                PageFilter::Children { directory } => {
+                    read.children_after(root, directory, after, limit + 1)?
+                }
+                PageFilter::NoExtension => {
+                    read.entries_by_extension(root, None, after, limit + 1)?
+                }
+                PageFilter::Extension { suffix } => {
+                    read.entries_by_extension(root, Some(suffix.as_os_str()), after, limit + 1)?
+                }
+            };
+            if entries.len() > limit as usize {
+                entries.pop();
+                next = entries.last().map(|entry| entry.entry.id);
+            }
+            entries
+        }
+    };
+    Ok(QueryResult {
+        watermark: read.watermark(),
+        entries,
+        next,
+    })
 }
 
 struct CancelSearch(Arc<AtomicBool>);

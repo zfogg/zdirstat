@@ -113,6 +113,14 @@ counts are unsigned 64-bit JSON integers.
 the scoped snapshot. Older servers can ignore the optional field, so clients
 that require a pinned result must compare the response watermark themselves.
 
+For a single root, `POST /v1/root-query` accepts `root`, its committed `revision` from
+`/v1/status`, and the same `query` as `/v1/query`. Each page checks that root revision in the
+same database read and returns the global watermark observed by that read. Commits to other roots
+may advance that watermark; a change to the requested root returns HTTP 409. This fence does not
+provide a common snapshot across different roots. `POST /v1/index-report` accepts the same `root`
+and root `revision` and returns scan times, issues, and the observed global watermark under the
+same root-revision check.
+
 The `query.op` value is `entry` with `id`, `by_path` with `path`, `ancestry` with `id`,
 or `page` with `after`, `limit`, and `filter`. Ancestry starts with the hit and walks toward
 the root. Pages range from 1 to 512 entries in ascending ID order. The filter is

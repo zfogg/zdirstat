@@ -5195,3 +5195,273 @@ async fn explicit_server_indexed_search_requests_catch_up() {
     assert!(catch_up.load(Ordering::SeqCst));
     server.abort();
 }
+
+#[tokio::test]
+async fn root_query_and_index_report_stay_valid_across_other_root_commits_and_reject_stale_revision()
+ {
+    use zdirstat::api::{IndexReportRequest, RootQueryRequest};
+
+    struct MultiRefresh(Vec<PathBuf>);
+
+    impl Refresh for MultiRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            self.0.clone()
+        }
+
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root_a = fixture.path().join("root-a");
+    let root_b = fixture.path().join("root-b");
+    fs::create_dir_all(root_a.join("sub")).unwrap();
+    fs::create_dir(&root_b).unwrap();
+    fs::write(root_a.join("alpha.txt"), b"alpha").unwrap();
+    fs::write(root_a.join("beta.log"), b"beta-bytes").unwrap();
+    fs::write(root_a.join("sub").join("gamma.txt"), b"gamma").unwrap();
+    fs::write(root_b.join("other.txt"), b"other").unwrap();
+    let root_a = fs::canonicalize(root_a).unwrap();
+    let root_b = fs::canonicalize(root_b).unwrap();
+
+    let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+    let scan_a = index
+        .scan(&root_a, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_a = index.commit(&[scan_a]).unwrap().unwrap();
+    let scan_b = index
+        .scan(&root_b, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_b = index.commit(&[scan_b]).unwrap().unwrap();
+    assert_eq!(commit_a.revision, Revision(1));
+    assert_eq!(commit_b.revision, Revision(2));
+
+    let expected_a = index.read().unwrap().snapshot(&root_a).unwrap().unwrap();
+    let expected_paths: Vec<PathBuf> = expected_a
+        .entries()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(expected_paths.len(), 5);
+
+    let api = Api::new(
+        index.clone(),
+        Arc::new(MultiRefresh(vec![root_a.clone(), root_b.clone()])),
+    )
+    .unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.watermark, Revision(2));
+    let rev_a = status
+        .roots
+        .iter()
+        .find(|entry| entry.root == root_a)
+        .expect("root A in status")
+        .revision;
+    assert_eq!(rev_a, Revision(1));
+
+    // Start paging root A and read its scan report at A's original revision.
+    let page1 = client
+        .root_query(&RootQueryRequest {
+            root: root_a.clone(),
+            revision: rev_a,
+            query: Query::Page {
+                after: None,
+                limit: 2,
+                filter: PageFilter::All,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(page1.watermark, Revision(2));
+    assert_eq!(page1.entries.len(), 2);
+    let after = page1.next.expect("first page has continuation");
+
+    let report1 = client
+        .index_report(&IndexReportRequest {
+            root: root_a.clone(),
+            revision: rev_a,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report1.watermark, Revision(2));
+    assert_eq!(report1.times, expected_a.times());
+    assert_eq!(report1.issues, expected_a.issues());
+
+    // Update root B so the global watermark advances while root A's revision stays unchanged.
+    fs::write(root_b.join("later.txt"), b"updated-b").unwrap();
+    let scan_b2 = index
+        .scan(&root_b, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_b2 = index.commit(&[scan_b2]).unwrap().unwrap();
+    assert_eq!(commit_b2.revision, Revision(3));
+
+    // Contrast: global-watermark-fenced /v1/query rejects the prior global watermark.
+    assert!(matches!(
+        client
+            .query(&QueryRequest {
+                root: root_a.clone(),
+                watermark: Some(Revision(2)),
+                query: Query::Page {
+                    after: Some(after),
+                    limit: 2,
+                    filter: PageFilter::All,
+                },
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+
+    // Root-revision-fenced paging and scan report for A still succeed using A's original revision.
+    let mut collected = page1.entries;
+    let mut cursor = Some(after);
+    while let Some(next_after) = cursor {
+        let page = client
+            .root_query(&RootQueryRequest {
+                root: root_a.clone(),
+                revision: rev_a,
+                query: Query::Page {
+                    after: Some(next_after),
+                    limit: 2,
+                    filter: PageFilter::All,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.watermark, Revision(3));
+        collected.extend(page.entries);
+        cursor = page.next;
+    }
+    let collected_paths: Vec<PathBuf> = collected
+        .iter()
+        .map(|entry| entry.entry.path.clone())
+        .collect();
+    assert_eq!(collected_paths, expected_paths);
+
+    let report2 = client
+        .index_report(&IndexReportRequest {
+            root: root_a.clone(),
+            revision: rev_a,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report2.watermark, Revision(3));
+    assert_eq!(report2.times, report1.times);
+    assert_eq!(report2.issues, report1.issues);
+
+    // Now update root A; both endpoints must reject A's stale revision with HTTP 409.
+    let added = root_a.join("delta.txt");
+    fs::write(&added, b"changed-a").unwrap();
+    let scan_a2 = index
+        .scan(&root_a, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_a2 = index.commit(&[scan_a2]).unwrap().unwrap();
+    assert_eq!(commit_a2.revision, Revision(4));
+
+    assert!(matches!(
+        client
+            .root_query(&RootQueryRequest {
+                root: root_a.clone(),
+                revision: rev_a,
+                query: Query::Page {
+                    after: Some(after),
+                    limit: 2,
+                    filter: PageFilter::All,
+                },
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .index_report(&IndexReportRequest {
+                root: root_a.clone(),
+                revision: rev_a,
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+
+    // Revision(0) is rejected with 409 and unindexed roots return 404.
+    assert!(matches!(
+        client
+            .root_query(&RootQueryRequest {
+                root: root_a.clone(),
+                revision: Revision(0),
+                query: Query::ByPath {
+                    path: added.clone(),
+                },
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .index_report(&IndexReportRequest {
+                root: root_a.clone(),
+                revision: Revision(0),
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    let missing = fixture.path().join("unindexed");
+    assert!(matches!(
+        client
+            .root_query(&RootQueryRequest {
+                root: missing.clone(),
+                revision: Revision(1),
+                query: Query::Page {
+                    after: None,
+                    limit: 2,
+                    filter: PageFilter::All,
+                },
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    assert!(matches!(
+        client
+            .index_report(&IndexReportRequest {
+                root: missing,
+                revision: Revision(1),
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+
+    // Querying and reading the report at A's new revision succeeds with the updated tree.
+    let fresh_lookup = client
+        .root_query(&RootQueryRequest {
+            root: root_a.clone(),
+            revision: commit_a2.revision,
+            query: Query::ByPath {
+                path: added.clone(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(fresh_lookup.watermark, Revision(4));
+    assert_eq!(fresh_lookup.entries.len(), 1);
+    assert_eq!(fresh_lookup.entries[0].entry.path, added);
+
+    let fresh_report = client
+        .index_report(&IndexReportRequest {
+            root: root_a,
+            revision: commit_a2.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fresh_report.watermark, Revision(4));
+
+    server.abort();
+}

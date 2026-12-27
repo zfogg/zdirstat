@@ -807,6 +807,17 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub async fn root_query(&self, query: &super::RootQueryRequest) -> Result<QueryResult, Error> {
+        self.post("/v1/root-query", query, false).await
+    }
+
+    pub async fn index_report(
+        &self,
+        request: &super::IndexReportRequest,
+    ) -> Result<super::IndexReport, Error> {
+        self.post("/v1/index-report", request, false).await
+    }
+
     pub(super) async fn freshness_start(
         &self,
         request: &super::freshness_session::Start,
