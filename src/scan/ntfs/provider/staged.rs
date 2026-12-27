@@ -1,4 +1,4 @@
-//! Disk-backed staged NTFS MFT scanning.
+//! Disk-backed staged and resumable NTFS MFT scanning.
 #[cfg(windows)]
 use std::num::NonZeroUsize;
 use std::{io, ops::ControlFlow, path::Path, time::SystemTime};
@@ -7,6 +7,450 @@ use ntfs_mft::{RawMftEntry, Volume};
 
 use super::super::{self as ntfs, mft_io_error};
 use super::*;
+use crate::index::mft_staging::{
+    MftCheckpoint, MftCheckpointIdentity, RecordChunk, StagedBaseRecord, StagedExtensionRecord,
+};
+pub(crate) use crate::index::mft_staging::{MftEmittedEntry, MftScanPhase};
+
+const DEFAULT_RECORD_CHUNK: u64 = 32_768;
+const DEFAULT_STITCH_CHUNK: usize = 4_096;
+const DEFAULT_PATH_CHUNK: usize = 4_096;
+const DEFAULT_EMIT_BATCH: usize = 512;
+
+/// Progress snapshot reported by one bounded `ResumableMftScan::step` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "consumed by resumable daemon initial scan")]
+pub(crate) struct MftStepProgress {
+    pub phase: MftScanPhase,
+    pub processed: u64,
+    pub total: u64,
+    pub verifying: bool,
+}
+
+/// Final summary returned when all MFT phases finish and root identity is re-verified.
+#[derive(Debug, Clone)]
+#[allow(dead_code, reason = "consumed by resumable daemon initial scan")]
+pub(crate) struct MftCompletion {
+    pub root: PathBuf,
+    pub root_object: ObjectId,
+    pub started_at: SystemTime,
+    pub finished_at: SystemTime,
+    pub incomplete: bool,
+    pub issues: Vec<ScanIssue>,
+}
+
+/// Outcome of one bounded, cancellable step of `ResumableMftScan`.
+#[derive(Debug)]
+#[allow(dead_code, reason = "consumed by resumable daemon initial scan")]
+pub(crate) enum MftStep {
+    /// Durable progress made in record scanning, extension stitching, or path resolution.
+    Progress(MftStepProgress),
+    /// Parent-before-child batch ready to commit to `index.sqlite3`.
+    /// Call `ack_emitted(cursor)` only AFTER committing the batch.
+    Batch {
+        entries: Vec<MftEmittedEntry>,
+        cursor: i64,
+        progress: MftStepProgress,
+    },
+    /// All phases completed and root identity re-verified.
+    /// Checkpoint remains on disk until `cleanup()` is called explicitly.
+    Complete(MftCompletion),
+}
+
+/// Persistent, chunked, resumable NTFS MFT initial scan engine.
+///
+/// Backed by a per-root SQLite checkpoint inside `checkpoint_dir` (outside `staging/`).
+/// Dropping or cancelling leaves the checkpoint intact for restart; only explicit
+/// `cleanup()` deletes the checkpoint file.
+#[allow(dead_code, reason = "consumed by resumable daemon initial scan")]
+pub(crate) struct ResumableMftScan {
+    root: PathBuf,
+    root_object: ObjectId,
+    root_number: u64,
+    root_observation: Observation,
+    root_issues: Vec<io::Error>,
+    volume_serial: u64,
+    #[cfg(windows)]
+    retained_root: std::fs::File,
+    volume: Volume,
+    bulk_stream: Option<ntfs::bulk::BulkChunkStream>,
+    checkpoint: MftCheckpoint,
+    record_chunk_size: u64,
+    stitch_chunk_size: usize,
+    path_chunk_size: usize,
+    emit_batch_size: usize,
+}
+
+#[allow(dead_code, reason = "consumed by resumable daemon initial scan")]
+impl ResumableMftScan {
+    /// Open or resume a durable MFT scan for `root` storing its checkpoint inside `checkpoint_dir`.
+    ///
+    /// Verifies volume root eligibility, raw MFT permissions, and volume/root identity
+    /// BEFORE creating or opening any checkpoint file so fallback to walk leaves no artifacts.
+    pub(crate) fn open(root: &Path, checkpoint_dir: &Path) -> io::Result<Self> {
+        let root = absolute_root(root)?;
+        #[cfg(windows)]
+        if root.parent().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "resumable MFT scan is only used for volume roots on Windows",
+            ));
+        }
+        #[cfg(windows)]
+        let retained_root = native::open_mft_root(&root)?;
+        #[cfg(windows)]
+        let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
+        #[cfg(not(windows))]
+        let (root_observation, root_issues) = native::observe(&root)?;
+        if root_observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let root_object = root_observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let root_number = (root_object.file as u64) & ntfs::RECORD_MASK;
+        #[cfg(not(windows))]
+        if root_number != ntfs::ROOT_DIRECTORY_RECORD {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "resumable MFT scan is only used for NTFS volume roots",
+            ));
+        }
+        let volume = volume_for(&root).map_err(mft_io_error)?;
+        #[cfg(windows)]
+        verify_windows_root_volume(&volume, &retained_root, root_object)?;
+        let (volume_serial, total_records, checkpoint, bulk_stream) = {
+            let mft = volume.raw_mft().map_err(mft_io_error)?;
+            #[cfg(windows)]
+            let volume_serial = {
+                let source = mft
+                    .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?;
+                let index = ntfs::index::DirectoryIndex::new(source)?;
+                if mft.volume_serial() != root_object.volume
+                    || index.volume_serial() != root_object.volume
+                {
+                    return Err(io::Error::other("NTFS volume does not match scan root"));
+                }
+                mft.volume_serial()
+            };
+            #[cfg(not(windows))]
+            let volume_serial = mft.volume_serial();
+            let file_record_size =
+                u64::try_from(mft.file_record_size()).map_err(io::Error::other)?;
+            if file_record_size == 0 {
+                return Err(io::Error::other("invalid NTFS file record size"));
+            }
+            let stream_bytes = mft.byte_reader().map_err(mft_io_error)?.len();
+            let total_records = stream_bytes / file_record_size;
+            let identity = MftCheckpointIdentity {
+                root: root.clone(),
+                root_object,
+                volume_serial,
+                total_records,
+            };
+            let checkpoint = MftCheckpoint::open_or_create(checkpoint_dir, identity)?;
+            let bulk_stream = if checkpoint.state().phase == MftScanPhase::ScanningRecords {
+                let stream = ntfs::bulk::BulkChunkStream::open(&mft, volume_serial)?;
+                if stream.total_records() != total_records {
+                    return Err(io::Error::other("NTFS MFT stream record count changed"));
+                }
+                Some(stream)
+            } else {
+                None
+            };
+            (volume_serial, total_records, checkpoint, bulk_stream)
+        };
+        let _ = total_records;
+        Ok(Self {
+            root,
+            root_object,
+            root_number,
+            root_observation,
+            root_issues,
+            volume_serial,
+            #[cfg(windows)]
+            retained_root,
+            volume,
+            bulk_stream,
+            checkpoint,
+            record_chunk_size: DEFAULT_RECORD_CHUNK,
+            stitch_chunk_size: DEFAULT_STITCH_CHUNK,
+            path_chunk_size: DEFAULT_PATH_CHUNK,
+            emit_batch_size: DEFAULT_EMIT_BATCH,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn root_object(&self) -> ObjectId {
+        self.root_object
+    }
+
+    pub(crate) fn phase(&self) -> MftScanPhase {
+        self.checkpoint.state().phase
+    }
+
+    pub(crate) fn is_resumed(&self) -> bool {
+        self.checkpoint.is_resumed()
+    }
+
+    pub(crate) fn checkpoint_path(&self) -> &Path {
+        self.checkpoint.path()
+    }
+
+    pub(crate) fn progress(&self) -> MftStepProgress {
+        let state = self.checkpoint.state();
+        let total_records = self.checkpoint.identity().total_records;
+        match state.phase {
+            MftScanPhase::ScanningRecords => MftStepProgress {
+                phase: state.phase,
+                processed: state.next_record,
+                total: total_records,
+                verifying: false,
+            },
+            MftScanPhase::StitchingExtensions => MftStepProgress {
+                phase: state.phase,
+                processed: state.stitched_extensions,
+                total: state.total_extensions,
+                verifying: true,
+            },
+            MftScanPhase::ResolvingPaths => MftStepProgress {
+                phase: state.phase,
+                processed: state.expanded_paths,
+                total: state.next_path_position.max(total_records),
+                verifying: true,
+            },
+            MftScanPhase::EmittingBatches => MftStepProgress {
+                phase: state.phase,
+                processed: state.emitted_count,
+                total: state.next_path_position,
+                verifying: true,
+            },
+            MftScanPhase::Complete => MftStepProgress {
+                phase: state.phase,
+                processed: state.next_path_position,
+                total: state.next_path_position,
+                verifying: true,
+            },
+        }
+    }
+
+    /// Execute one bounded, cancellable step of the current durable phase.
+    pub(crate) fn step(&mut self, cancel: &dyn Fn() -> bool) -> io::Result<MftStep> {
+        if cancel() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        match self.checkpoint.state().phase {
+            MftScanPhase::ScanningRecords => self.step_scanning_records(cancel),
+            MftScanPhase::StitchingExtensions => self.step_stitching_extensions(cancel),
+            MftScanPhase::ResolvingPaths => self.step_resolving_paths(cancel),
+            MftScanPhase::EmittingBatches => self.step_emitting_batches(),
+            MftScanPhase::Complete => Ok(MftStep::Complete(self.build_completion())),
+        }
+    }
+
+    fn step_scanning_records(&mut self, cancel: &dyn Fn() -> bool) -> io::Result<MftStep> {
+        if self.bulk_stream.is_none() {
+            let mft = self.volume.raw_mft().map_err(mft_io_error)?;
+            let stream = ntfs::bulk::BulkChunkStream::open(&mft, self.volume_serial)?;
+            if stream.total_records() != self.checkpoint.identity().total_records {
+                return Err(io::Error::other("NTFS MFT stream record count changed"));
+            }
+            self.bulk_stream = Some(stream);
+        }
+        let start = self.checkpoint.state().next_record;
+        let raw_chunk = self
+            .bulk_stream
+            .as_mut()
+            .expect("bulk stream initialized")
+            .read_chunk(&self.volume, start, self.record_chunk_size, cancel)?;
+        let chunk = convert_bulk_chunk(raw_chunk, self.root_object.volume);
+        let state = self.checkpoint.commit_record_chunk(&chunk)?;
+        if state.phase != MftScanPhase::ScanningRecords {
+            self.bulk_stream = None;
+        }
+        Ok(MftStep::Progress(self.progress()))
+    }
+
+    fn step_stitching_extensions(&mut self, cancel: &dyn Fn() -> bool) -> io::Result<MftStep> {
+        #[cfg(windows)]
+        let expected_root_ref =
+            Some(u64::try_from(self.root_object.file).map_err(io::Error::other)?);
+        #[cfg(not(windows))]
+        let expected_root_ref = None;
+        self.checkpoint.stitch_extensions_chunk(
+            self.stitch_chunk_size,
+            self.root_number,
+            expected_root_ref,
+            cancel,
+        )?;
+        Ok(MftStep::Progress(self.progress()))
+    }
+
+    fn step_resolving_paths(&mut self, cancel: &dyn Fn() -> bool) -> io::Result<MftStep> {
+        self.checkpoint
+            .expand_paths_chunk(self.path_chunk_size, self.root_number, cancel)?;
+        Ok(MftStep::Progress(self.progress()))
+    }
+
+    fn step_emitting_batches(&mut self) -> io::Result<MftStep> {
+        match self
+            .checkpoint
+            .read_emit_batch(self.emit_batch_size, &self.root_observation)?
+        {
+            Some((entries, cursor)) => {
+                let total = self.checkpoint.state().next_path_position;
+                let progress = MftStepProgress {
+                    phase: MftScanPhase::EmittingBatches,
+                    processed: u64::try_from(cursor + 1).unwrap_or(total),
+                    total,
+                    verifying: true,
+                };
+                Ok(MftStep::Batch {
+                    entries,
+                    cursor,
+                    progress,
+                })
+            }
+            None => {
+                let current_root = native::observe(&self.root)?.0;
+                if current_root.object != Some(self.root_object)
+                    || current_root.kind != EntryKind::Directory
+                {
+                    return Err(io::Error::other("NTFS scan root changed during the scan"));
+                }
+                #[cfg(windows)]
+                verify_windows_root_path(&self.retained_root, &self.root, self.root_object)?;
+                self.checkpoint.mark_complete()?;
+                Ok(MftStep::Complete(self.build_completion()))
+            }
+        }
+    }
+
+    /// Durably acknowledge a committed `MftStep::Batch` cursor.
+    pub(crate) fn ack_emitted(&mut self, cursor: i64) -> io::Result<()> {
+        self.checkpoint.ack_emitted(cursor)?;
+        Ok(())
+    }
+
+    /// Close the checkpoint database and remove the per-root checkpoint file + sidecars.
+    /// Call ONLY after finalizing the root scan in `index.sqlite3`.
+    pub(crate) fn cleanup(self) -> io::Result<()> {
+        self.checkpoint.cleanup()
+    }
+
+    fn build_completion(&self) -> MftCompletion {
+        let state = self.checkpoint.state();
+        let finished_at = SystemTime::now();
+        let mut issues = Vec::new();
+        for error in &self.root_issues {
+            issues.push(ScanIssue {
+                path: self.root.clone(),
+                kind: error.kind(),
+                message: error.to_string(),
+            });
+        }
+        if state.incomplete {
+            issues.push(ScanIssue {
+                path: self.root.clone(),
+                kind: io::ErrorKind::Other,
+                message: "NTFS MFT records changed or could not be inspected completely".to_owned(),
+            });
+        }
+        issues.push(ScanIssue {
+            path: self.root.clone(),
+            kind: io::ErrorKind::Unsupported,
+            message: UNFENCED_NTFS_ISSUE.to_owned(),
+        });
+        MftCompletion {
+            root: self.root.clone(),
+            root_object: self.root_object,
+            started_at: state.started_at,
+            finished_at,
+            incomplete: state.incomplete,
+            issues,
+        }
+    }
+}
+
+fn convert_bulk_chunk(raw: ntfs::bulk::BulkRecordChunk, volume: u64) -> RecordChunk {
+    let mut bases = Vec::with_capacity(raw.bases.len());
+    let mut incomplete_flag = false;
+    for ntfs::bulk::BulkBaseRecord { entry, evidence } in raw.bases {
+        let names_complete = evidence
+            .metadata
+            .is_some_and(|metadata| present_complete(metadata.file_names));
+        incomplete_flag |= entry.record_number >= ntfs::FIRST_USER_RECORD
+            && (evidence.changed_or_unreadable || !names_complete);
+        let value = observation(Path::new(""), &entry, &evidence, volume);
+        let mut links = Vec::new();
+        if entry.record_number >= ntfs::FIRST_USER_RECORD {
+            for link in &entry.links {
+                if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                    links.push((
+                        link.parent_reference.get(),
+                        link.file_name.as_utf16().to_vec(),
+                    ));
+                }
+            }
+            if !entry.file_name.is_empty()
+                && entry.namespace != ntfs_mft::FileNameNamespace::Dos
+                && !entry.links.iter().any(|link| {
+                    link.parent_reference == entry.parent_reference
+                        && link.file_name == entry.file_name
+                })
+            {
+                links.push((
+                    entry.parent_reference.get(),
+                    entry.file_name.as_utf16().to_vec(),
+                ));
+            }
+        }
+        bases.push(StagedBaseRecord {
+            number: entry.record_number,
+            reference: entry.file_reference.get(),
+            directory: entry.is_directory,
+            reparse: entry.is_reparse_point,
+            has_unnamed_data: entry.has_unnamed_data,
+            names_complete,
+            observation: value,
+            links,
+        });
+    }
+    let mut extensions = Vec::with_capacity(raw.extensions.len());
+    for ext in raw.extensions {
+        let links = ext
+            .links
+            .iter()
+            .filter(|link| link.namespace != ntfs_mft::FileNameNamespace::Dos)
+            .map(|link| {
+                (
+                    link.parent_reference.get(),
+                    link.file_name.as_utf16().to_vec(),
+                )
+            })
+            .collect();
+        extensions.push(StagedExtensionRecord {
+            ext_record: ext.ext_record,
+            base_reference: ext.base_reference,
+            links,
+        });
+    }
+    RecordChunk {
+        bases,
+        extensions,
+        next_record: raw.next_record,
+        unaccounted_delta: raw.unaccounted_count,
+        unknown_bitmap_delta: raw.unknown_bitmap_slots,
+        incomplete_flag,
+    }
+}
 
 fn stage_paths(
     staged: &mut crate::index::mft_staging::MftStage,
@@ -763,5 +1207,132 @@ pub(crate) mod staged_paths_tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn resumable_mft_open_rejects_non_volume_subdir_without_creating_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let subdir = temp.path().join("subdir");
+        let checkpoint_dir = temp.path().join("checkpoints");
+        std::fs::create_dir(&subdir).unwrap();
+        let err = ResumableMftScan::open(&subdir, &checkpoint_dir)
+            .err()
+            .expect("subdirectory should not open raw MFT");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            !checkpoint_dir.exists(),
+            "failed open must not create checkpoint directory or file"
+        );
+    }
+
+    #[test]
+    fn resumable_checkpoint_rejects_directory_cycles_and_skips_own_checkpoint_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vol");
+        let checkpoint_dir = root.clone();
+        let root_ref = (1_u64 << 48) | 5;
+        let dir_ref = (1_u64 << 48) | 25;
+        let identity = MftCheckpointIdentity {
+            root: root.clone(),
+            root_object: ObjectId {
+                volume: 1,
+                file: u128::from(root_ref),
+            },
+            volume_serial: 1,
+            total_records: 30,
+        };
+        let cp_path = MftCheckpoint::checkpoint_path(&checkpoint_dir, &root);
+        let cp_name = cp_path.file_name().unwrap().to_str().unwrap().to_owned();
+        let cp_wal_name = format!("{cp_name}-wal");
+
+        // Verify checkpoint file and WAL sidecar are skipped during path resolution.
+        let mut cp = MftCheckpoint::open_or_create(&checkpoint_dir, identity.clone()).unwrap();
+        let root_obs = value(EntryKind::Directory, u128::from(root_ref));
+        cp.commit_record_chunk(&RecordChunk {
+            bases: vec![
+                StagedBaseRecord {
+                    number: 5,
+                    reference: root_ref,
+                    directory: true,
+                    reparse: false,
+                    has_unnamed_data: false,
+                    names_complete: true,
+                    observation: root_obs.clone(),
+                    links: vec![],
+                },
+                StagedBaseRecord {
+                    number: 25,
+                    reference: dir_ref,
+                    directory: false,
+                    reparse: false,
+                    has_unnamed_data: true,
+                    names_complete: true,
+                    observation: value(EntryKind::File, u128::from(dir_ref)),
+                    links: vec![
+                        (root_ref, cp_name.encode_utf16().collect()),
+                        (root_ref, cp_wal_name.encode_utf16().collect()),
+                        (root_ref, "keep.txt".encode_utf16().collect()),
+                    ],
+                },
+            ],
+            extensions: vec![],
+            next_record: 30,
+            unaccounted_delta: 0,
+            unknown_bitmap_delta: 0,
+            incomplete_flag: false,
+        })
+        .unwrap();
+        cp.stitch_extensions_chunk(16, 5, Some(root_ref), &|| false)
+            .unwrap();
+        while cp.state().phase == MftScanPhase::ResolvingPaths {
+            cp.expand_paths_chunk(16, 5, &|| false).unwrap();
+        }
+        let (batch, cursor) = cp.read_emit_batch(32, &root_obs).unwrap().unwrap();
+        cp.ack_emitted(cursor).unwrap();
+        let paths: Vec<PathBuf> = batch.into_iter().map(|e| e.observation.path).collect();
+        assert_eq!(paths, vec![root.clone(), root.join("keep.txt")]);
+        cp.cleanup().unwrap();
+
+        // Verify directory cycle is rejected.
+        let mut cycle = MftCheckpoint::open_or_create(&checkpoint_dir, identity).unwrap();
+        cycle
+            .commit_record_chunk(&RecordChunk {
+                bases: vec![
+                    StagedBaseRecord {
+                        number: 5,
+                        reference: root_ref,
+                        directory: true,
+                        reparse: false,
+                        has_unnamed_data: false,
+                        names_complete: true,
+                        observation: root_obs,
+                        links: vec![],
+                    },
+                    StagedBaseRecord {
+                        number: 25,
+                        reference: dir_ref,
+                        directory: true,
+                        reparse: false,
+                        has_unnamed_data: false,
+                        names_complete: true,
+                        observation: value(EntryKind::Directory, u128::from(dir_ref)),
+                        links: vec![
+                            (root_ref, "sub".encode_utf16().collect()),
+                            (dir_ref, "loop".encode_utf16().collect()),
+                        ],
+                    },
+                ],
+                extensions: vec![],
+                next_record: 30,
+                unaccounted_delta: 0,
+                unknown_bitmap_delta: 0,
+                incomplete_flag: false,
+            })
+            .unwrap();
+        cycle
+            .stitch_extensions_chunk(16, 5, Some(root_ref), &|| false)
+            .unwrap();
+        assert!(cycle.expand_paths_chunk(16, 5, &|| false).is_err());
+        cycle.cleanup().unwrap();
     }
 }
