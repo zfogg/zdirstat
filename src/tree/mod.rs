@@ -58,6 +58,11 @@ pub trait TreeDirectorySource {
         metric: ByteMetric,
         limit: u32,
     ) -> Result<SortedChildren, TreeError>;
+
+    /// Notify the source that a previously returned directory candidate will
+    /// never be expanded via [`Self::children`], allowing stateful sources to
+    /// release retained traversal metadata.
+    fn discard_candidate(&mut self, _id: EntryId) {}
 }
 
 /// Tree source backed by an in-memory `Snapshot` (local walk, NTFS MFT scan,
@@ -454,15 +459,19 @@ fn push_bounded_candidate(
     frontier: &mut BTreeSet<BestFirstCandidate>,
     candidate: BestFirstCandidate,
     remaining: usize,
-) {
+) -> Option<BestFirstCandidate> {
     if remaining == 0 {
-        return;
+        return Some(candidate);
     }
     if frontier.len() < remaining {
         frontier.insert(candidate);
+        None
     } else if frontier.last().is_some_and(|worst| candidate < *worst) {
-        frontier.pop_last();
+        let evicted = frontier.pop_last();
         frontier.insert(candidate);
+        evicted
+    } else {
+        Some(candidate)
     }
 }
 
@@ -492,6 +501,9 @@ pub fn build_tree<S: TreeDirectorySource>(
     let effective = effective_metric(&root, options.metric);
 
     if options.max_depth == 0 || options.limit == 0 || root.kind != EntryKind::Directory {
+        if root.kind == EntryKind::Directory {
+            source.discard_candidate(root.id);
+        }
         return Ok(BoundedTree {
             root: root.clone(),
             root_display_path: root_display_path.clone(),
@@ -525,7 +537,7 @@ pub fn build_tree<S: TreeDirectorySource>(
     )?;
     total_children.insert(root.id, root_page.total);
     for child in root_page.entries {
-        push_bounded_candidate(
+        if let Some(discarded) = push_bounded_candidate(
             &mut frontier,
             BestFirstCandidate {
                 parent: root.id,
@@ -535,7 +547,10 @@ pub fn build_tree<S: TreeDirectorySource>(
                 metric: effective,
             },
             options.limit,
-        );
+        ) && discarded.entry.kind == EntryKind::Directory
+        {
+            source.discard_candidate(discarded.entry.id);
+        }
     }
 
     let mut selected_count = 0usize;
@@ -557,29 +572,40 @@ pub fn build_tree<S: TreeDirectorySource>(
 
         let remaining = options.limit - selected_count;
         while frontier.len() > remaining {
-            frontier.pop_last();
+            if let Some(evicted) = frontier.pop_last()
+                && evicted.entry.kind == EntryKind::Directory
+            {
+                source.discard_candidate(evicted.entry.id);
+            }
         }
 
-        if entry_kind == EntryKind::Directory && depth < options.max_depth && remaining > 0 {
-            let page = source.children(
-                entry_id,
-                options.sort,
-                effective,
-                u32::try_from(remaining).unwrap_or(u32::MAX),
-            )?;
-            total_children.insert(entry_id, page.total);
-            for child in page.entries {
-                push_bounded_candidate(
-                    &mut frontier,
-                    BestFirstCandidate {
-                        parent: entry_id,
-                        entry: child,
-                        depth: depth + 1,
-                        sort: options.sort,
-                        metric: effective,
-                    },
-                    remaining,
-                );
+        if entry_kind == EntryKind::Directory {
+            if depth < options.max_depth && remaining > 0 {
+                let page = source.children(
+                    entry_id,
+                    options.sort,
+                    effective,
+                    u32::try_from(remaining).unwrap_or(u32::MAX),
+                )?;
+                total_children.insert(entry_id, page.total);
+                for child in page.entries {
+                    if let Some(discarded) = push_bounded_candidate(
+                        &mut frontier,
+                        BestFirstCandidate {
+                            parent: entry_id,
+                            entry: child,
+                            depth: depth + 1,
+                            sort: options.sort,
+                            metric: effective,
+                        },
+                        remaining,
+                    ) && discarded.entry.kind == EntryKind::Directory
+                    {
+                        source.discard_candidate(discarded.entry.id);
+                    }
+                }
+            } else {
+                source.discard_candidate(entry_id);
             }
         }
     }
@@ -1690,5 +1716,210 @@ mod tests {
         all_file_sizes.sort_unstable_by(|a, b| b.cmp(a));
         all_file_sizes.truncate(4);
         assert_eq!(selected_file_sizes, all_file_sizes);
+    }
+
+    #[test]
+    fn build_tree_discards_all_evicted_max_depth_and_unexpanded_directory_candidates() {
+        use std::collections::HashSet;
+
+        struct TrackingSource<'a> {
+            inner: SnapshotTreeSource<'a>,
+            active_dirs: HashSet<EntryId>,
+            expanded_dirs: Vec<EntryId>,
+            discarded_dirs: Vec<EntryId>,
+            max_active_before_expand: usize,
+        }
+
+        impl<'a> TrackingSource<'a> {
+            fn new(snapshot: &'a Snapshot) -> Self {
+                let mut active_dirs = HashSet::new();
+                if snapshot.root().kind == EntryKind::Directory {
+                    active_dirs.insert(snapshot.root().id);
+                }
+                Self {
+                    inner: SnapshotTreeSource::new(snapshot),
+                    active_dirs,
+                    expanded_dirs: Vec::new(),
+                    discarded_dirs: Vec::new(),
+                    max_active_before_expand: 0,
+                }
+            }
+        }
+
+        impl TreeDirectorySource for TrackingSource<'_> {
+            fn root(&self) -> &Entry {
+                self.inner.root()
+            }
+
+            fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a Path {
+                self.inner.display_path(entry)
+            }
+
+            fn children(
+                &mut self,
+                parent: EntryId,
+                sort: TreeSort,
+                metric: ByteMetric,
+                limit: u32,
+            ) -> Result<SortedChildren, TreeError> {
+                self.max_active_before_expand =
+                    self.max_active_before_expand.max(self.active_dirs.len());
+                assert!(
+                    self.active_dirs.remove(&parent),
+                    "directory {parent:?} must be active when expanded"
+                );
+                self.expanded_dirs.push(parent);
+                let page = self.inner.children(parent, sort, metric, limit)?;
+                for entry in &page.entries {
+                    if entry.kind == EntryKind::Directory {
+                        assert!(
+                            self.active_dirs.insert(entry.id),
+                            "duplicate active directory {:?}",
+                            entry.id
+                        );
+                    }
+                }
+                Ok(page)
+            }
+
+            fn discard_candidate(&mut self, id: EntryId) {
+                assert!(
+                    self.active_dirs.remove(&id),
+                    "discarded directory {id:?} must be active and discarded only once"
+                );
+                self.discarded_dirs.push(id);
+            }
+        }
+
+        // Build a 3-level directory-heavy tree:
+        // root -> 6 depth-1 dirs -> 6 depth-2 dirs each -> 2 depth-3 dirs each.
+        let mut entries = vec![make_entry(
+            1,
+            None,
+            "/root",
+            EntryKind::Directory,
+            known(0, 0),
+            known(1_000_000, 1_000_000),
+        )];
+        let mut next_id = 2u64;
+        for d1 in 0..6u64 {
+            let d1_id = next_id;
+            next_id += 1;
+            let d1_size = (10 - d1) * 10_000;
+            entries.push(make_entry(
+                d1_id,
+                Some(1),
+                &format!("/root/d{d1}"),
+                EntryKind::Directory,
+                known(0, 0),
+                known(d1_size, d1_size),
+            ));
+            for d2 in 0..6u64 {
+                let d2_id = next_id;
+                next_id += 1;
+                // Make top d2 children of d0 larger than lower d1 siblings so
+                // push_bounded_candidate evicts existing frontier entries.
+                let d2_size = (10 - d1) * 1_500 + (6 - d2) * 1_000;
+                entries.push(make_entry(
+                    d2_id,
+                    Some(d1_id),
+                    &format!("/root/d{d1}/sub{d2}"),
+                    EntryKind::Directory,
+                    known(0, 0),
+                    known(d2_size, d2_size),
+                ));
+                for d3 in 0..2u64 {
+                    let d3_id = next_id;
+                    next_id += 1;
+                    let d3_size = d2_size / 4 + d3 * 10;
+                    entries.push(make_entry(
+                        d3_id,
+                        Some(d2_id),
+                        &format!("/root/d{d1}/sub{d2}/leaf{d3}"),
+                        EntryKind::Directory,
+                        known(0, 0),
+                        known(d3_size, d3_size),
+                    ));
+                }
+            }
+        }
+        let snapshot = Snapshot::new(
+            EntryId(1),
+            entries,
+            test_times(),
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Case 1: max_depth=2, limit=5 exercises frontier eviction, max-depth
+        // non-expansion, and remaining==0 non-expansion.
+        let mut source = TrackingSource::new(&snapshot);
+        let options = TreeOptions {
+            max_depth: 2,
+            limit: 5,
+            sort: TreeSort::Size,
+            metric: ByteMetric::Allocated,
+        };
+        let tree = build_tree(&mut source, options).unwrap();
+        assert_eq!(
+            tree.lines.len()
+                - 1
+                - tree
+                    .lines
+                    .iter()
+                    .filter(|l| matches!(l.kind, TreeLineKind::More { .. }))
+                    .count(),
+            5
+        );
+        assert!(
+            source.active_dirs.is_empty(),
+            "all non-expanded directory candidates must be discarded: {:?}",
+            source.active_dirs
+        );
+        assert!(
+            !source.discarded_dirs.is_empty(),
+            "expected evicted and max-depth directories to be discarded"
+        );
+        assert!(
+            source.max_active_before_expand <= options.limit,
+            "active directories before expansion ({}) exceeded limit ({})",
+            source.max_active_before_expand,
+            options.limit
+        );
+
+        // Case 2: max_depth=1 exercises every selected child sitting at max_depth.
+        let mut depth1_source = TrackingSource::new(&snapshot);
+        build_tree(
+            &mut depth1_source,
+            TreeOptions {
+                max_depth: 1,
+                limit: 4,
+                sort: TreeSort::Size,
+                metric: ByteMetric::Allocated,
+            },
+        )
+        .unwrap();
+        assert!(depth1_source.active_dirs.is_empty());
+        assert_eq!(depth1_source.expanded_dirs, vec![EntryId(1)]);
+        assert_eq!(depth1_source.discarded_dirs.len(), 4);
+
+        // Case 3: max_depth=0 and limit=0 discard root cleanly without expanding.
+        for (max_depth, limit) in [(0, 5), (3, 0)] {
+            let mut zero_source = TrackingSource::new(&snapshot);
+            build_tree(
+                &mut zero_source,
+                TreeOptions {
+                    max_depth,
+                    limit,
+                    sort: TreeSort::Size,
+                    metric: ByteMetric::Allocated,
+                },
+            )
+            .unwrap();
+            assert!(zero_source.active_dirs.is_empty());
+            assert!(zero_source.expanded_dirs.is_empty());
+            assert_eq!(zero_source.discarded_dirs, vec![EntryId(1)]);
+        }
     }
 }

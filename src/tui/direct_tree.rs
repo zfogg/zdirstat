@@ -112,7 +112,9 @@ impl<'a, S: MapDirectorySource> DirectTreeSource<'a, S> {
     fn new(source: &'a S, root: IndexedEntry, local: bool, cancel: &'a dyn Fn() -> bool) -> Self {
         let root_entry = root.entry.clone();
         let mut directories = HashMap::new();
-        directories.insert(root_entry.id, root);
+        if root_entry.kind == EntryKind::Directory {
+            directories.insert(root_entry.id, root);
+        }
         Self {
             source,
             root: root_entry,
@@ -126,6 +128,10 @@ impl<'a, S: MapDirectorySource> DirectTreeSource<'a, S> {
 impl<S: MapDirectorySource> TreeDirectorySource for DirectTreeSource<'_, S> {
     fn root(&self) -> &Entry {
         &self.root
+    }
+
+    fn discard_candidate(&mut self, id: EntryId) {
+        self.directories.remove(&id);
     }
 
     fn children(
@@ -1059,5 +1065,166 @@ mod tests {
             err.downcast_ref::<api::Error>(),
             Some(api::Error::DirectResnapshot)
         ));
+    }
+
+    #[test]
+    fn direct_tree_source_bounds_retained_directories_and_discards_evicted_and_max_depth() {
+        struct InMemoryMapSource {
+            children: HashMap<EntryId, Vec<IndexedEntry>>,
+        }
+
+        impl MapDirectorySource for InMemoryMapSource {
+            fn visit_children(
+                &self,
+                directory: &IndexedEntry,
+                _cancel: &dyn Fn() -> bool,
+                visit: &mut dyn FnMut(IndexedEntry) -> Result<(), index::Error>,
+            ) -> Result<(), index::Error> {
+                if let Some(entries) = self.children.get(&directory.entry.id) {
+                    for entry in entries {
+                        visit(entry.clone())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        struct ObservingDirectTreeSource<'a, S> {
+            inner: DirectTreeSource<'a, S>,
+            max_len_before_children: usize,
+            discard_calls: usize,
+        }
+
+        impl<S: MapDirectorySource> TreeDirectorySource for ObservingDirectTreeSource<'_, S> {
+            fn root(&self) -> &Entry {
+                self.inner.root()
+            }
+
+            fn children(
+                &mut self,
+                parent: EntryId,
+                sort: TreeSort,
+                metric: ByteMetric,
+                limit: u32,
+            ) -> Result<SortedChildren, TreeError> {
+                self.max_len_before_children = self
+                    .max_len_before_children
+                    .max(self.inner.directories.len());
+                self.inner.children(parent, sort, metric, limit)
+            }
+
+            fn discard_candidate(&mut self, id: EntryId) {
+                self.discard_calls += 1;
+                self.inner.discard_candidate(id);
+            }
+        }
+
+        fn make_dir(id: u64, parent: u64, path: PathBuf, bytes: u64) -> IndexedEntry {
+            let mut indexed = make_link(
+                id,
+                parent,
+                path,
+                EntryKind::Directory,
+                Some(id.into()),
+                Some(1),
+                known(0, 0),
+                Some(ts(100 + id)),
+                Some(ts(50 + id)),
+            );
+            indexed.entry.subtree_bytes = known(bytes, bytes);
+            indexed
+        }
+
+        let root_path = PathBuf::from("/direct-wide");
+        let mut root_indexed = IndexedEntry {
+            entry: Entry {
+                id: EntryId(1),
+                parent: None,
+                path: root_path.clone(),
+                kind: EntryKind::Directory,
+                object: Some(ObjectId { volume: 1, file: 1 }),
+                observed_bytes: known(0, 0),
+                subtree_bytes: known(1_000_000, 1_000_000),
+                descendants: Default::default(),
+                observed_at: Some(ts(1000)),
+                modified_at: Some(ts(500)),
+                created_at: Some(ts(100)),
+                coverage: crate::snapshot::Coverage::Complete,
+                stale: false,
+            },
+            links: Some(1),
+            direct_coverage: crate::snapshot::Coverage::Complete,
+            newest_file_mtime: Some(ts(500)),
+            earliest_file_birth: Some(ts(100)),
+        };
+        root_indexed.entry.descendants.directories = 100;
+
+        // Build a directory-heavy 3-level hierarchy:
+        // root -> 10 depth-1 dirs -> 10 depth-2 dirs each -> 5 depth-3 dirs each.
+        // Without discard_candidate, expanding ~limit directories would retain O(limit^2)
+        // entries in `DirectTreeSource::directories`.
+        let mut children: HashMap<EntryId, Vec<IndexedEntry>> = HashMap::new();
+        let mut next_id = 2u64;
+        let mut root_children = Vec::new();
+        for d1 in 0..10u64 {
+            let d1_id = next_id;
+            next_id += 1;
+            let d1_path = root_path.join(format!("d{d1:02}"));
+            let d1_bytes = (20 - d1) * 10_000;
+            root_children.push(make_dir(d1_id, 1, d1_path.clone(), d1_bytes));
+
+            let mut d2_children = Vec::new();
+            for d2 in 0..10u64 {
+                let d2_id = next_id;
+                next_id += 1;
+                let d2_path = d1_path.join(format!("sub{d2:02}"));
+                let d2_bytes = (20 - d1) * 2_000 + (10 - d2) * 1_000;
+                d2_children.push(make_dir(d2_id, d1_id, d2_path.clone(), d2_bytes));
+
+                let mut d3_children = Vec::new();
+                for d3 in 0..5u64 {
+                    let d3_id = next_id;
+                    next_id += 1;
+                    let d3_path = d2_path.join(format!("leaf{d3:02}"));
+                    let d3_bytes = d2_bytes / 5 + (5 - d3) * 10;
+                    d3_children.push(make_dir(d3_id, d2_id, d3_path, d3_bytes));
+                }
+                children.insert(EntryId(d2_id), d3_children);
+            }
+            children.insert(EntryId(d1_id), d2_children);
+        }
+        children.insert(EntryId(1), root_children);
+
+        let map_source = InMemoryMapSource { children };
+        let cancel = || false;
+
+        for (max_depth, limit) in [(3, 8), (2, 6), (1, 5), (2, 1), (0, 5), (3, 0)] {
+            let options = TreeOptions {
+                max_depth,
+                limit,
+                sort: TreeSort::Size,
+                metric: ByteMetric::Allocated,
+            };
+            let mut source = ObservingDirectTreeSource {
+                inner: DirectTreeSource::new(&map_source, root_indexed.clone(), true, &cancel),
+                max_len_before_children: 0,
+                discard_calls: 0,
+            };
+            let _tree = build_tree(&mut source, options).unwrap();
+            assert!(
+                source.inner.directories.is_empty(),
+                "directories leaked for max_depth={max_depth} limit={limit}: {}",
+                source.inner.directories.len()
+            );
+            assert!(
+                source.max_len_before_children <= limit,
+                "directories len before children ({}) exceeded limit ({limit}) for max_depth={max_depth}",
+                source.max_len_before_children
+            );
+            assert!(
+                source.discard_calls > 0,
+                "expected discard_candidate to be invoked for max_depth={max_depth} limit={limit}"
+            );
+        }
     }
 }

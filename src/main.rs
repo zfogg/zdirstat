@@ -319,10 +319,12 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
     let mut saw_root_only_flag = false;
     let mut saw_positional = false;
     let mut moved_positionals: Vec<OsString> = Vec::new();
+    let mut separator_index: Option<usize> = None;
     let mut index = 1;
     while let Some(arg) = args.get(index) {
         let bytes = arg.as_encoded_bytes();
         if bytes == b"--" {
+            separator_index = Some(index);
             break;
         }
         if bytes.starts_with(b"-") && bytes.len() > 1 {
@@ -343,8 +345,10 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
                         args[index] = attached;
                         args.remove(index + 1);
                         index += 1;
-                    } else {
+                    } else if args.get(index + 1).is_some_and(|value| value != "--") {
                         index += 2;
+                    } else {
+                        index += 1;
                     }
                     continue;
                 }
@@ -363,12 +367,13 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
         saw_positional = true;
         if disambiguate {
             let trailing = &args[index + 1..];
-            let has_trailing_flags = !trailing.iter().any(|item| item == "--")
+            let has_separator = trailing.iter().any(|item| item == "--");
+            let has_trailing_flags = !has_separator
                 && trailing.iter().any(|item| {
                     let item = item.as_encoded_bytes();
                     item.starts_with(b"-") && item.len() > 1
                 });
-            if has_trailing_flags || !moved_positionals.is_empty() {
+            if has_separator || has_trailing_flags || !moved_positionals.is_empty() {
                 moved_positionals.push(args.remove(index));
                 continue;
             }
@@ -378,8 +383,12 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
         index += 1;
     }
     if !moved_positionals.is_empty() {
-        args.push(OsString::from("--"));
-        args.extend(moved_positionals);
+        if let Some(sep) = separator_index {
+            args.splice(sep + 1..sep + 1, moved_positionals);
+        } else {
+            args.push(OsString::from("--"));
+            args.extend(moved_positionals);
+        }
     }
 }
 
@@ -2792,6 +2801,58 @@ mod automatic_index_tests {
         // An existing `--` terminator is preserved as-is.
         let already_terminated = normalize(&["zdirstat", "--tui", "--", "tree"]);
         assert_eq!(already_terminated, ["zdirstat", "--tui", "--", "tree"]);
+
+        // Trailing `--` terminator after a colliding positional splices the positional
+        // right after the existing `--` instead of inserting a duplicate `--`.
+        let trailing_sep = normalize(&["zdirstat", "--tui", "tree", "--"]);
+        assert_eq!(trailing_sep, ["zdirstat", "--tui", "--", "tree"]);
+        let parsed = command().try_get_matches_from(&trailing_sep).unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert!(parsed.get_flag("tui"));
+        assert_eq!(
+            parsed.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("tree"))
+        );
+
+        let trailing_flag_and_sep =
+            normalize(&["zdirstat", "--tui", "tree", "--color", "always", "--"]);
+        assert_eq!(
+            trailing_flag_and_sep,
+            ["zdirstat", "--tui", "--color", "always", "--", "tree"]
+        );
+        assert_eq!(
+            appearance(&trailing_flag_and_sep).color,
+            ColorChoice::Always
+        );
+        let parsed = command()
+            .try_get_matches_from(&trailing_flag_and_sep)
+            .unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert!(parsed.get_flag("tui"));
+        assert_eq!(
+            parsed.get_one::<String>("color").map(String::as_str),
+            Some("always")
+        );
+        assert_eq!(
+            parsed.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("tree"))
+        );
+
+        // A value-taking root flag immediately followed by `--` must not skip past `--`
+        // and inject a duplicate terminator.
+        let value_flag_before_sep =
+            normalize(&["zdirstat", "--tui", "--output-file", "--", "tree"]);
+        assert_eq!(
+            value_flag_before_sep,
+            ["zdirstat", "--tui", "--output-file", "--", "tree"]
+        );
+        let err = command()
+            .try_get_matches_from(&value_flag_before_sep)
+            .unwrap_err();
+        let baseline_err = command()
+            .try_get_matches_from(["zdirstat", "--tui", "--output-file", "--", "dir1"])
+            .unwrap_err();
+        assert_eq!(err.kind(), baseline_err.kind());
 
         // Second positional colliding with a subcommand name is disambiguated so Clap
         // rejects the unexpected extra positional instead of invoking `tree .`.
