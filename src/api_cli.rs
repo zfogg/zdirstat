@@ -92,12 +92,10 @@ pub(crate) fn indexed_args() -> [Arg; 6] {
     indexed_args_inner(true)
 }
 
-#[allow(dead_code)] // Consumed by subcommands such as tree_cli.
 pub(crate) fn subcommand_indexed_args() -> [Arg; 6] {
     indexed_args_inner(false)
 }
 
-#[allow(dead_code)] // Consumed by subcommands such as tree_cli.
 pub(crate) fn index_file_arg() -> Arg {
     Arg::new("index-file")
         .long("index-file")
@@ -1668,9 +1666,7 @@ pub(crate) fn open_local_refreshed(
         .unwrap_or_else(|| Path::new("."));
     let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
+    let unicode = progress_unicode(args);
     let mut progress = crate::local_input::ScanProgress::new(true, unicode);
     let ntfs_mft = crate::resolve_scan_method_mft(args, &root);
     let update = index.scan_with_method(&root, ntfs_mft, |event| {
@@ -1897,11 +1893,31 @@ pub(crate) fn loading_with_cancellation(
         Some(cancelled) => zdirstat::loading::LoadingTracker::with_cancellation(kind, cancelled),
         None => zdirstat::loading::LoadingTracker::new(kind),
     });
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
+    let unicode = progress_unicode(args);
     let animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     (tracker, animation)
+}
+
+fn progress_unicode(args: &ArgMatches) -> bool {
+    use std::io::IsTerminal;
+
+    progress_unicode_for(
+        args,
+        io::stderr().is_terminal(),
+        zdirstat::util::terminal::supports_utf8(),
+    )
+}
+
+fn progress_unicode_for(args: &ArgMatches, is_tty: bool, supports_utf8: bool) -> bool {
+    let explicit = args
+        .try_get_one::<String>("glyphs")
+        .ok()
+        .flatten()
+        .map(String::as_str);
+    let is_default = explicit.is_none()
+        || args.value_source("glyphs") == Some(clap_builder::parser::ValueSource::DefaultValue);
+    crate::resolve_glyphs(explicit, is_default, is_tty, supports_utf8)
+        == zdirstat::map::Glyphs::Utf8
 }
 
 fn existing_direct_error(client: &Client, error: api::Error) -> FrameError {
@@ -2621,5 +2637,31 @@ mod automatic_service_tests {
                 "expected root conflict with --volumes: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn progress_unicode_honors_auto_glyphs_on_non_utf8_ttys() {
+        let default_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree"])
+            .unwrap();
+        assert!(!progress_unicode_for(&default_tree, true, false));
+        assert!(progress_unicode_for(&default_tree, true, true));
+        assert!(progress_unicode_for(&default_tree, false, false));
+
+        let auto_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "auto"])
+            .unwrap();
+        assert!(!progress_unicode_for(&auto_tree, true, false));
+        assert!(progress_unicode_for(&auto_tree, true, true));
+
+        let utf8_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "utf8"])
+            .unwrap();
+        assert!(progress_unicode_for(&utf8_tree, true, false));
+
+        let ascii_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "ascii"])
+            .unwrap();
+        assert!(!progress_unicode_for(&ascii_tree, true, true));
     }
 }

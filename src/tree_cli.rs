@@ -1,5 +1,7 @@
 use std::{
+    ffi::OsString,
     io::{self, IsTerminal, Write},
+    ops::Deref,
     path::{Path, PathBuf},
 };
 
@@ -14,7 +16,8 @@ use zdirstat::{
     config::Config,
     loading::{LoadingKind, LoadingSource},
     map::{Glyphs, StyleRole},
-    snapshot::{ByteMetric, Coverage, Snapshot},
+    palette::{SizeColor, TerminalPalette, Theme},
+    snapshot::{ByteMetric, Coverage, ScanIssue, Snapshot},
     tree::{
         BoundedTree, ClientTreeSource, IconMode, IndexReadTreeSource, RenderOptions, TreeError,
         TreeOptions, TreeSort, build_snapshot_tree, build_tree, render_tree_styled,
@@ -23,6 +26,133 @@ use zdirstat::{
 };
 
 use crate::{ScanMode, api_cli, local_input};
+
+/// Root flags that are shared with `zdirstat tree` and forwarded when passed
+/// before the `tree` subcommand (unless overridden after `tree`).
+pub(crate) const SHARED_ROOT_FLAGS: &[&str] = &[
+    "metric",
+    "glyphs",
+    "color",
+    "colorscheme",
+    "scan-method",
+    "indexed",
+    "server",
+    "endpoint",
+    "api-token-file",
+    "api-ca-file",
+    "api-config",
+    "index-file",
+    "refresh-index",
+];
+
+pub(crate) enum EffectiveMatches<'a> {
+    Borrowed(&'a ArgMatches),
+    Owned(ArgMatches),
+}
+
+impl Deref for EffectiveMatches<'_> {
+    type Target = ArgMatches;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(matches) => matches,
+            Self::Owned(matches) => matches,
+        }
+    }
+}
+
+/// Forward explicitly-passed shared root flags into `tree` when they were not
+/// explicitly overridden after the `tree` subcommand.
+pub(crate) fn merge_root_options<'a>(
+    root: &ArgMatches,
+    tree: &'a ArgMatches,
+) -> Result<EffectiveMatches<'a>, String> {
+    let any_root_shared = SHARED_ROOT_FLAGS
+        .iter()
+        .any(|id| root.value_source(id) == Some(ValueSource::CommandLine));
+    if !any_root_shared {
+        return Ok(EffectiveMatches::Borrowed(tree));
+    }
+
+    let pick = |id: &str| -> Option<&ArgMatches> {
+        if tree.value_source(id) == Some(ValueSource::CommandLine) {
+            Some(tree)
+        } else if root.value_source(id) == Some(ValueSource::CommandLine) {
+            Some(root)
+        } else {
+            None
+        }
+    };
+
+    let mut argv: Vec<OsString> = vec![OsString::from("tree")];
+
+    if tree.value_source("depth") == Some(ValueSource::CommandLine)
+        && let Some(depth) = tree.get_one::<usize>("depth")
+    {
+        argv.push(format!("--depth={depth}").into());
+    }
+    if tree.value_source("limit") == Some(ValueSource::CommandLine)
+        && let Some(limit) = tree.get_one::<usize>("limit")
+    {
+        argv.push(format!("--limit={limit}").into());
+    }
+    for id in ["sort", "icons"] {
+        if tree.value_source(id) == Some(ValueSource::CommandLine)
+            && let Some(value) = tree.get_one::<String>(id)
+        {
+            argv.push(format!("--{id}={value}").into());
+        }
+    }
+    if tree.value_source("no-bars") == Some(ValueSource::CommandLine) && tree.get_flag("no-bars") {
+        argv.push("--no-bars".into());
+    }
+
+    for id in [
+        "metric",
+        "glyphs",
+        "color",
+        "colorscheme",
+        "scan-method",
+        "server",
+        "endpoint",
+    ] {
+        if let Some(source) = pick(id)
+            && let Some(value) = source.get_one::<String>(id)
+        {
+            argv.push(format!("--{id}={value}").into());
+        }
+    }
+    for id in ["api-token-file", "api-ca-file", "api-config", "index-file"] {
+        if let Some(source) = pick(id)
+            && let Some(value) = source.get_one::<PathBuf>(id)
+        {
+            let mut flag = OsString::from(format!("--{id}="));
+            flag.push(value.as_os_str());
+            argv.push(flag);
+        }
+    }
+    if let Some(source) = pick("indexed")
+        && let Some(&value) = source.get_one::<bool>("indexed")
+    {
+        argv.push(format!("--indexed={value}").into());
+    }
+    if let Some(source) = pick("refresh-index")
+        && source.get_flag("refresh-index")
+    {
+        argv.push("--refresh-index".into());
+    }
+    if tree.value_source("path") == Some(ValueSource::CommandLine)
+        && let Some(path) = tree.get_one::<PathBuf>("path")
+    {
+        argv.push("--".into());
+        argv.push(path.as_os_str().to_os_string());
+    }
+
+    command()
+        .try_get_matches_from(argv)
+        .map(EffectiveMatches::Owned)
+        .map_err(|error| error.to_string().trim().to_owned())
+}
 
 pub(crate) fn command() -> Command {
     Command::new("tree")
@@ -128,14 +258,14 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     let explicit_indexed = options.get_one::<bool>("indexed").copied();
     let explicit_server = options.get_one::<String>("server").is_some()
         || options.get_one::<String>("endpoint").is_some();
+    let explicit_remote = explicit_indexed == Some(true) || explicit_server;
     let mode = crate::select_scan_mode(
         explicit_indexed,
         explicit_server,
         options.get_one::<PathBuf>("index-file").is_some(),
         options.get_flag("refresh-index"),
         || {
-            let expanded = local_input::expand_home(root);
-            let is_file = expanded.as_deref().unwrap_or(root).is_file();
+            let is_file = is_local_regular_file(root);
             if options.get_flag("refresh-index") || (is_file && explicit_indexed != Some(true)) {
                 return false;
             }
@@ -145,15 +275,16 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     .map_err(FrameError::from)?;
 
     let (tree, probe_local, catch_up) = match mode {
-        ScanMode::LocalScan => {
-            let snapshot = open_local_snapshot(options, root, glyphs, metric)?;
-            crate::report_scan(&snapshot, resolved_appearance);
-            let probe_local = snapshot.archive().is_none();
-            let tree = build_snapshot_tree(&snapshot, tree_options)?;
-            (tree, probe_local, None)
-        }
+        ScanMode::LocalScan => open_local_tree(
+            options,
+            root,
+            glyphs,
+            metric,
+            tree_options,
+            resolved_appearance,
+        )?,
         ScanMode::LocalExisting => {
-            if api_cli::use_local_mft(options, root)? {
+            if !is_local_regular_file(root) && api_cli::use_local_mft(options, root)? {
                 let tree = build_local_mft_tree(options, root, tree_options, resolved_appearance)?;
                 (tree, true, None)
             } else {
@@ -167,11 +298,14 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
                     Err(_) => {
                         // Bare `--indexed=true` without a running server or existing DB:
                         // fall back to a local scan.
-                        let snapshot = open_local_snapshot(options, root, glyphs, metric)?;
-                        crate::report_scan(&snapshot, resolved_appearance);
-                        let probe_local = snapshot.archive().is_none();
-                        let tree = build_snapshot_tree(&snapshot, tree_options)?;
-                        (tree, probe_local, None)
+                        open_local_tree(
+                            options,
+                            root,
+                            glyphs,
+                            metric,
+                            tree_options,
+                            resolved_appearance,
+                        )?
                     }
                 }
             }
@@ -184,52 +318,43 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
         }
         ScanMode::ServerLive | ScanMode::ServerExisting => {
             let config = startup_config()?;
-            if let Some((client, scope)) = crate::select_direct_server(&config, options, root)? {
-                let (progress, animation) = api_cli::loading(options, LoadingKind::RemoteMftRoot);
-                let tree =
-                    tui::build_direct_mft_tree(&client, &scope, tree_options, progress.as_ref())?;
-                drop(animation);
-                crate::diagnostic(
-                    resolved_appearance,
-                    StyleRole::Warning,
-                    &format!("scan of {scope:?} has partial coverage"),
-                );
-                (tree, false, None)
-            } else {
-                let client = api_cli::client(&config, options)?;
-                let runtime = api_cli::runtime()?;
-                match try_remote_paged_tree(
-                    &client,
-                    &runtime,
-                    options,
-                    root,
-                    tree_options,
-                    resolved_appearance,
-                )? {
-                    Some(tree) => (tree, false, None),
-                    None => {
-                        let (snapshot, catch_up) = if mode == ScanMode::ServerLive {
-                            api_cli::open(&config, options, root)?
-                        } else {
-                            (
-                                api_cli::open_existing(&config, options, root, None, None)?,
-                                None,
-                            )
-                        };
-                        crate::report_scan(&snapshot, resolved_appearance);
-                        let tree = build_snapshot_tree(&snapshot, tree_options)?;
-                        (tree, false, catch_up)
-                    }
-                }
-            }
+            open_server_tree(
+                &config,
+                options,
+                root,
+                glyphs,
+                metric,
+                tree_options,
+                resolved_appearance,
+                mode,
+                explicit_remote,
+            )?
         }
         ScanMode::ServerRefresh => {
             let config = startup_config()?;
-            let snapshot =
-                api_cli::open_server_refreshed(&config, options, root, None, None, false)?;
-            crate::report_scan(&snapshot, resolved_appearance);
-            let tree = build_snapshot_tree(&snapshot, tree_options)?;
-            (tree, false, None)
+            match api_cli::open_server_refreshed(&config, options, root, None, None, false) {
+                Ok(snapshot) => {
+                    crate::report_scan(&snapshot, resolved_appearance);
+                    let tree = build_snapshot_tree(&snapshot, tree_options)?;
+                    (tree, false, None)
+                }
+                Err(error) if crate::direct_snapshot_limit(error.as_ref()) => {
+                    let Some((client, scope)) =
+                        crate::select_direct_server(&config, options, root)?
+                    else {
+                        return Err("direct MFT scope is no longer available".into());
+                    };
+                    let tree = build_remote_mft_tree(
+                        options,
+                        &client,
+                        &scope,
+                        tree_options,
+                        resolved_appearance,
+                    )?;
+                    (tree, false, None)
+                }
+                Err(error) => return Err(error),
+            }
         }
     };
 
@@ -253,8 +378,8 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     let content = render_tree_styled(
         &tree,
         render_options,
-        |role| palette.anstyle(role),
-        |color| palette.size_anstyle(color),
+        |role| tree_role_style(palette, role),
+        |color| tree_size_style(palette, color),
     );
 
     let write_result = {
@@ -282,6 +407,166 @@ pub(crate) fn run(options: &ArgMatches, appearance: Appearance) -> Result<(), Fr
     }
 
     write_result
+}
+
+fn tree_role_style(palette: TerminalPalette, role: StyleRole) -> anstyle::Style {
+    // Inline tree text inherits the terminal's own background so tokens never
+    // paint patchy opaque boxes on custom or transparent terminals.
+    palette.anstyle(role).bg_color(None)
+}
+
+fn tree_size_style(palette: TerminalPalette, color: SizeColor) -> anstyle::Style {
+    // `TerminalPalette::size_anstyle` uses an inverse surface (dark ink on
+    // white fill in Dark mode, light ink on black fill in Light mode). When
+    // stripping the background pill for dense tree rows, select the opposite
+    // theme's size ink so light inks sit on dark terminals and dark inks sit on
+    // light terminals with high contrast.
+    let fg_palette = TerminalPalette {
+        theme: match palette.theme {
+            Theme::Dark => Theme::Light,
+            Theme::Light => Theme::Dark,
+        },
+        depth: palette.depth,
+    };
+    fg_palette.size_anstyle(color).bg_color(None)
+}
+
+fn is_local_regular_file(root: &Path) -> bool {
+    let expanded = local_input::expand_home(root);
+    expanded.as_deref().unwrap_or(root).is_file()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_server_tree(
+    config: &Config,
+    options: &ArgMatches,
+    root: &Path,
+    glyphs: Glyphs,
+    metric: ByteMetric,
+    tree_options: TreeOptions,
+    appearance: Appearance,
+    mode: ScanMode,
+    explicit_remote: bool,
+) -> Result<(BoundedTree, bool, Option<api_cli::CatchUp>), FrameError> {
+    if let Some((client, scope)) = crate::select_direct_server(config, options, root)? {
+        let tree = build_remote_mft_tree(options, &client, &scope, tree_options, appearance)?;
+        return Ok((tree, false, None));
+    }
+    let client = api_cli::client(config, options)?;
+    let runtime = api_cli::runtime()?;
+    let check_loopback_freshness = mode == ScanMode::ServerLive && !explicit_remote;
+    let paged = try_remote_paged_tree(
+        &client,
+        &runtime,
+        options,
+        root,
+        tree_options,
+        appearance,
+        check_loopback_freshness,
+    );
+    match paged {
+        Ok(RemotePagedTree::Found(tree)) => Ok((*tree, false, None)),
+        Ok(RemotePagedTree::Unindexed) if mode == ScanMode::ServerLive && !explicit_remote => {
+            // Default auto mode: fall back smoothly to a local scan when the
+            // local daemon does not have this path indexed yet.
+            open_local_tree(options, root, glyphs, metric, tree_options, appearance)
+        }
+        Ok(RemotePagedTree::Unindexed | RemotePagedTree::Unavailable) => {
+            if mode == ScanMode::ServerLive {
+                match api_cli::open(config, options, root) {
+                    Ok((snapshot, catch_up)) => {
+                        crate::report_scan(&snapshot, appearance);
+                        let tree = build_snapshot_tree(&snapshot, tree_options)?;
+                        Ok((tree, false, catch_up))
+                    }
+                    Err(error)
+                        if should_fallback_to_local_scan(explicit_remote, error.as_ref()) =>
+                    {
+                        open_local_tree(options, root, glyphs, metric, tree_options, appearance)
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let snapshot = api_cli::open_existing(config, options, root, None, None)?;
+                crate::report_scan(&snapshot, appearance);
+                let tree = build_snapshot_tree(&snapshot, tree_options)?;
+                Ok((tree, false, None))
+            }
+        }
+        Err(error)
+            if mode == ScanMode::ServerLive
+                && should_fallback_to_local_scan(explicit_remote, error.as_ref()) =>
+        {
+            open_local_tree(options, root, glyphs, metric, tree_options, appearance)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn open_local_tree(
+    options: &ArgMatches,
+    root: &Path,
+    glyphs: Glyphs,
+    metric: ByteMetric,
+    tree_options: TreeOptions,
+    appearance: Appearance,
+) -> Result<(BoundedTree, bool, Option<api_cli::CatchUp>), FrameError> {
+    let snapshot = open_local_snapshot(options, root, glyphs, metric)?;
+    crate::report_scan(&snapshot, appearance);
+    let probe_local = snapshot.archive().is_none();
+    let tree = build_snapshot_tree(&snapshot, tree_options)?;
+    Ok((tree, probe_local, None))
+}
+
+fn should_fallback_to_local_scan(
+    explicit_remote: bool,
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    if explicit_remote {
+        return false;
+    }
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if let Some(api_error) = cause.downcast_ref::<api::Error>() {
+            return matches!(
+                api_error,
+                api::Error::Response {
+                    status: 404 | 429 | 503,
+                    ..
+                } | api::Error::Transport(_)
+                    | api::Error::Timeout
+                    | api::Error::Disconnected
+            );
+        }
+        current = cause.source();
+    }
+    let message = error.to_string();
+    message.contains("indexed refresh queue is full")
+        || message.contains("outside the service's")
+        || message.contains("no committed index exists")
+        || message.contains("was not found")
+        || message.contains("HTTP 404")
+        || message.contains("HTTP 429")
+        || message.contains("HTTP 503")
+        || message.contains("timed out waiting for the first committed scan")
+}
+
+fn build_remote_mft_tree(
+    options: &ArgMatches,
+    client: &api::Client,
+    scope: &Path,
+    tree_options: TreeOptions,
+    appearance: Appearance,
+) -> Result<BoundedTree, FrameError> {
+    let (progress, animation) = api_cli::loading(options, LoadingKind::RemoteMftRoot);
+    let tree = tui::build_direct_mft_tree(client, scope, tree_options, progress.as_ref())?;
+    drop(animation);
+    crate::diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {scope:?} has partial coverage"),
+    );
+    Ok(tree)
 }
 
 fn startup_config() -> Result<Config, FrameError> {
@@ -329,9 +614,6 @@ fn open_local_snapshot(
             Ok(Some(snapshot)) => Ok(snapshot),
             Ok(None) => zdirstat::scan::reconcile::single_file_snapshot(&canonical)
                 .map_err(FrameError::from),
-            Err(zdirstat::archive::ArchiveError::Io(error)) => {
-                Err(format!("open {canonical:?}: {error}").into())
-            }
             Err(error) => Err(format!("open {canonical:?}: {error}").into()),
         };
     }
@@ -413,6 +695,53 @@ fn build_local_index_tree(
     Ok(tree)
 }
 
+enum RemotePagedTree {
+    Found(Box<BoundedTree>),
+    Unindexed,
+    Unavailable,
+}
+
+fn directory_mutated_locally(directory: &zdirstat::snapshot::Entry) -> bool {
+    let Ok((live, issues)) = zdirstat::scan::reconcile::observe_single_path(&directory.path) else {
+        return false;
+    };
+    issues.is_empty()
+        && live.kind == zdirstat::snapshot::EntryKind::Directory
+        && live.object == directory.object
+        && live.modified_at != directory.modified_at
+}
+
+fn fetch_remote_scoped_issues(
+    client: &api::Client,
+    runtime: &tokio::runtime::Runtime,
+    source_root: &Path,
+    scope: &Path,
+) -> Vec<ScanIssue> {
+    let Ok(status) = runtime.block_on(client.status()) else {
+        return Vec::new();
+    };
+    let expected_root = dunce::simplified(source_root);
+    let Some(root_status) = status.roots.iter().find(|entry| {
+        entry.revision != zdirstat::index::Revision(0)
+            && dunce::simplified(&entry.root) == expected_root
+    }) else {
+        return Vec::new();
+    };
+    let request = api::IndexReportRequest {
+        root: root_status.root.clone(),
+        revision: root_status.revision,
+    };
+    let Ok(report) = runtime.block_on(client.index_report(&request)) else {
+        return Vec::new();
+    };
+    let simplified_scope = dunce::simplified(scope);
+    report
+        .issues
+        .into_iter()
+        .filter(|issue| dunce::simplified(&issue.path).starts_with(simplified_scope))
+        .collect()
+}
+
 fn try_remote_paged_tree(
     client: &api::Client,
     runtime: &tokio::runtime::Runtime,
@@ -420,7 +749,8 @@ fn try_remote_paged_tree(
     requested: &Path,
     tree_options: TreeOptions,
     appearance: Appearance,
-) -> Result<Option<BoundedTree>, FrameError> {
+    check_loopback_freshness: bool,
+) -> Result<RemotePagedTree, FrameError> {
     let abs_requested = std::path::absolute(local_input::expand_home(requested)?)?;
     let canonical = dunce::canonicalize(&abs_requested).unwrap_or_else(|_| abs_requested.clone());
     let (progress, animation) = api_cli::loading(options, LoadingKind::RemoteIndex);
@@ -434,27 +764,39 @@ fn try_remote_paged_tree(
         ));
         let selected = match resolved {
             Ok(Some(selected)) => selected,
-            Ok(None) | Err(api::Error::Response { status: 404, .. }) => {
+            Ok(None) => {
                 drop(animation);
-                return Ok(None);
+                return Ok(RemotePagedTree::Unindexed);
+            }
+            Err(api::Error::Response { status: 404, .. }) => {
+                drop(animation);
+                return Ok(RemotePagedTree::Unavailable);
             }
             Err(error) if error.watermark_changed() && attempt < 2 => continue,
             Err(error) if error.watermark_changed() => {
                 drop(animation);
-                return Ok(None);
+                return Ok(RemotePagedTree::Unavailable);
             }
             Err(api::Error::Protocol(ref message))
                 if message.starts_with("indexed directory ")
                     && message.ends_with(" was not found") =>
             {
                 drop(animation);
-                return Ok(None);
+                return Ok(RemotePagedTree::Unindexed);
             }
             Err(error) => {
                 drop(animation);
                 return Err(api_cli::connect_error(client, error).into());
             }
         };
+
+        if check_loopback_freshness
+            && client.is_loopback()
+            && (selected.directory.stale || directory_mutated_locally(&selected.directory))
+        {
+            drop(animation);
+            return Ok(RemotePagedTree::Unavailable);
+        }
 
         let mut source = ClientTreeSource::new(
             client,
@@ -465,6 +807,12 @@ fn try_remote_paged_tree(
         );
         match build_tree(&mut source, tree_options) {
             Ok(tree) => {
+                let issues = fetch_remote_scoped_issues(
+                    client,
+                    runtime,
+                    &selected.source.path,
+                    &selected.directory.path,
+                );
                 progress.finish();
                 drop(animation);
                 if selected.directory.coverage != Coverage::Complete {
@@ -478,16 +826,23 @@ fn try_remote_paged_tree(
                         ),
                     );
                 }
-                return Ok(Some(tree));
+                for issue in issues {
+                    crate::diagnostic(
+                        appearance,
+                        StyleRole::Warning,
+                        &format!("{:?}: {}", issue.path, issue.message),
+                    );
+                }
+                return Ok(RemotePagedTree::Found(Box::new(tree)));
             }
             Err(TreeError::Api(api::Error::Response { status: 404, .. })) => {
                 drop(animation);
-                return Ok(None);
+                return Ok(RemotePagedTree::Unavailable);
             }
             Err(error) if error.watermark_changed() && attempt < 2 => continue,
             Err(error) if error.watermark_changed() => {
                 drop(animation);
-                return Ok(None);
+                return Ok(RemotePagedTree::Unavailable);
             }
             Err(TreeError::Api(error)) => {
                 drop(animation);
@@ -501,7 +856,7 @@ fn try_remote_paged_tree(
     }
 
     drop(animation);
-    Ok(None)
+    Ok(RemotePagedTree::Unavailable)
 }
 
 #[cfg(test)]
@@ -803,5 +1158,494 @@ mod tests {
             open_local_snapshot(&matches, &file, Glyphs::Utf8, ByteMetric::Allocated).unwrap();
         assert_eq!(file_snap.root().kind, zdirstat::snapshot::EntryKind::File);
         assert_eq!(file_snap.entries().len(), 1);
+    }
+
+    #[test]
+    fn tree_styles_never_emit_background_colors_and_preserve_theme_contrast() {
+        use zdirstat::palette::ColorDepth;
+
+        let roles = [
+            StyleRole::Focus,
+            StyleRole::Muted,
+            StyleRole::Rule,
+            StyleRole::Warning,
+            StyleRole::Text,
+        ];
+        let size_colors = [
+            SizeColor::Blue,
+            SizeColor::Green,
+            SizeColor::Yellow,
+            SizeColor::Red,
+        ];
+
+        for theme in [Theme::Dark, Theme::Light] {
+            for depth in [
+                ColorDepth::Monochrome,
+                ColorDepth::Ansi16,
+                ColorDepth::Ansi256,
+                ColorDepth::TrueColor,
+            ] {
+                let palette = TerminalPalette { theme, depth };
+                for role in roles {
+                    let style = tree_role_style(palette, role);
+                    assert_eq!(
+                        style.get_bg_color(),
+                        None,
+                        "role {role:?} under {theme:?}/{depth:?} must not set a background color"
+                    );
+                    if depth == ColorDepth::Monochrome {
+                        assert_eq!(style, anstyle::Style::new());
+                    } else {
+                        assert!(style.get_fg_color().is_some());
+                    }
+                }
+                for color in size_colors {
+                    let style = tree_size_style(palette, color);
+                    assert_eq!(
+                        style.get_bg_color(),
+                        None,
+                        "size color {color:?} under {theme:?}/{depth:?} must not set a background color"
+                    );
+                    if depth == ColorDepth::Monochrome {
+                        assert_eq!(style, anstyle::Style::new());
+                    } else {
+                        assert!(style.get_fg_color().is_some());
+                    }
+                }
+            }
+        }
+
+        // Verify dark and light size foreground inks are distinct and high-contrast
+        // (bright inks on dark terminals, dark inks on light terminals).
+        for depth in [
+            ColorDepth::Ansi16,
+            ColorDepth::Ansi256,
+            ColorDepth::TrueColor,
+        ] {
+            let dark = TerminalPalette {
+                theme: Theme::Dark,
+                depth,
+            };
+            let light = TerminalPalette {
+                theme: Theme::Light,
+                depth,
+            };
+            for color in size_colors {
+                assert_ne!(
+                    tree_size_style(dark, color).get_fg_color(),
+                    tree_size_style(light, color).get_fg_color(),
+                    "dark and light size foregrounds must differ for {color:?}/{depth:?}"
+                );
+            }
+        }
+
+        // Render an actual tree under TrueColor Dark and Light and confirm zero
+        // ANSI background SGR codes (`40`..`48`, `100`..`107`) appear anywhere.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("alpha.rs"), vec![b'a'; 4_096]).unwrap();
+        let matches = command().try_get_matches_from(["tree"]).unwrap();
+        let snapshot =
+            open_local_snapshot(&matches, temp.path(), Glyphs::Utf8, ByteMetric::Apparent).unwrap();
+        let tree = build_snapshot_tree(&snapshot, TreeOptions::default()).unwrap();
+
+        for theme in [Theme::Dark, Theme::Light] {
+            for depth in [ColorDepth::Ansi16, ColorDepth::TrueColor] {
+                let palette = TerminalPalette { theme, depth };
+                let rendered = render_tree_styled(
+                    &tree,
+                    RenderOptions {
+                        glyphs: Glyphs::Utf8,
+                        icons: IconMode::Auto,
+                        bars: true,
+                        width: Some(80),
+                        is_tty: true,
+                        probe_local: false,
+                    },
+                    |role| tree_role_style(palette, role),
+                    |color| tree_size_style(palette, color),
+                );
+                assert!(rendered.contains("\x1b["), "expected ANSI output");
+                for seq in rendered.split("\x1b[").skip(1) {
+                    let Some(end) = seq.find('m') else { continue };
+                    let params: Vec<&str> = seq[..end].split(';').collect();
+                    let mut idx = 0;
+                    while idx < params.len() {
+                        let code = params[idx];
+                        assert!(
+                            code != "48" && !matches!(code.parse::<u16>(), Ok(40..=47 | 100..=107)),
+                            "unexpected background SGR code {code:?} in ESC[{}m under {theme:?}/{depth:?}:\n{rendered}",
+                            &seq[..end]
+                        );
+                        if code == "38" {
+                            // Skip 38;5;N or 38;2;R;G;B payload tokens.
+                            idx += match params.get(idx + 1).copied() {
+                                Some("5") => 3,
+                                Some("2") => 5,
+                                _ => 1,
+                            };
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_root_options_forwards_shared_flags_respects_overrides_and_checks_conflicts() {
+        let parse_pair = |argv: &[&str]| -> Result<ArgMatches, String> {
+            let root = crate::command().try_get_matches_from(argv).unwrap();
+            let (_, tree) = root.subcommand().expect("tree subcommand");
+            merge_root_options(&root, tree).map(|effective| (*effective).clone())
+        };
+
+        // Forwarding pre-subcommand shared flags into `tree` preserves defaults for unmentioned flags.
+        let merged = parse_pair(&[
+            "zdirstat",
+            "--indexed=false",
+            "--glyphs",
+            "ascii",
+            "--metric",
+            "apparent",
+            "--scan-method",
+            "walk",
+            "--color",
+            "always",
+            "--colorscheme",
+            "light",
+            "tree",
+            "--depth",
+            "2",
+            "--limit",
+            "15",
+            "--sort",
+            "name",
+            "--icons",
+            "always",
+            "--no-bars",
+            "/tmp/sample",
+        ])
+        .unwrap();
+        assert_eq!(merged.get_one::<bool>("indexed"), Some(&false));
+        assert_eq!(
+            merged.get_one::<String>("glyphs").map(String::as_str),
+            Some("ascii")
+        );
+        assert_eq!(
+            merged.value_source("glyphs"),
+            Some(ValueSource::CommandLine)
+        );
+        assert_eq!(
+            merged.get_one::<String>("metric").map(String::as_str),
+            Some("apparent")
+        );
+        assert_eq!(
+            merged.get_one::<String>("scan-method").map(String::as_str),
+            Some("walk")
+        );
+        assert_eq!(
+            merged.get_one::<String>("color").map(String::as_str),
+            Some("always")
+        );
+        assert_eq!(
+            merged.get_one::<String>("colorscheme").map(String::as_str),
+            Some("light")
+        );
+        assert_eq!(merged.get_one::<usize>("depth"), Some(&2));
+        assert_eq!(merged.get_one::<usize>("limit"), Some(&15));
+        assert_eq!(
+            merged.get_one::<String>("sort").map(String::as_str),
+            Some("name")
+        );
+        assert_eq!(
+            merged.get_one::<String>("icons").map(String::as_str),
+            Some("always")
+        );
+        assert!(merged.get_flag("no-bars"));
+        assert_eq!(
+            merged.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("/tmp/sample"))
+        );
+
+        // Unmentioned `glyphs` retains `DefaultValue` even when another root flag is forwarded.
+        let default_glyphs = parse_pair(&["zdirstat", "--indexed=false", "tree", "."]).unwrap();
+        assert_eq!(default_glyphs.get_one::<bool>("indexed"), Some(&false));
+        assert_eq!(
+            default_glyphs.value_source("glyphs"),
+            Some(ValueSource::DefaultValue)
+        );
+
+        // Explicit flags after `tree` override flags placed before `tree`.
+        let overridden = parse_pair(&[
+            "zdirstat",
+            "--indexed=false",
+            "--glyphs",
+            "ascii",
+            "--metric",
+            "apparent",
+            "tree",
+            "--indexed=true",
+            "--glyphs",
+            "utf8",
+            "--metric",
+            "allocated",
+            ".",
+        ])
+        .unwrap();
+        assert_eq!(overridden.get_one::<bool>("indexed"), Some(&true));
+        assert_eq!(
+            overridden.get_one::<String>("glyphs").map(String::as_str),
+            Some("utf8")
+        );
+        assert_eq!(
+            overridden.get_one::<String>("metric").map(String::as_str),
+            Some("allocated")
+        );
+
+        // Server / index-file / refresh-index flags placed before `tree` are forwarded.
+        let pre_refresh = parse_pair(&[
+            "zdirstat",
+            "--indexed=true",
+            "--refresh-index",
+            "--index-file",
+            "custom.sqlite",
+            "tree",
+            ".",
+        ])
+        .unwrap();
+        assert_eq!(pre_refresh.get_one::<bool>("indexed"), Some(&true));
+        assert!(pre_refresh.get_flag("refresh-index"));
+        assert_eq!(
+            pre_refresh.get_one::<PathBuf>("index-file"),
+            Some(&PathBuf::from("custom.sqlite"))
+        );
+
+        // Cross-boundary conflict (`--server` before `tree`, `--index-file` after `tree`) is rejected.
+        let conflict = parse_pair(&[
+            "zdirstat",
+            "--server",
+            "http://127.0.0.1:8118",
+            "tree",
+            "--index-file",
+            "custom.sqlite",
+            ".",
+        ]);
+        assert!(conflict.is_err(), "expected cross-boundary conflict error");
+    }
+
+    #[test]
+    fn should_fallback_to_local_scan_distinguishes_auto_and_explicit_remote_modes() {
+        let busy: FrameError = "indexed refresh queue is full for \"/tmp/x\"; retry later".into();
+        let outside: FrameError = "path is outside the service's indexed roots".into();
+        let http_404: FrameError = Box::new(api::Error::Response {
+            status: 404,
+            code: "not_found".into(),
+            message: "not found".into(),
+        });
+        let http_503: FrameError = Box::new(api::Error::Response {
+            status: 503,
+            code: "busy".into(),
+            message: "busy".into(),
+        });
+        let permission: FrameError = "permission denied reading local path".into();
+
+        // Auto mode falls back on unindexed/outside-scope/busy/queue-full/404/503 errors.
+        assert!(should_fallback_to_local_scan(false, busy.as_ref()));
+        assert!(should_fallback_to_local_scan(false, outside.as_ref()));
+        assert!(should_fallback_to_local_scan(false, http_404.as_ref()));
+        assert!(should_fallback_to_local_scan(false, http_503.as_ref()));
+        assert!(!should_fallback_to_local_scan(false, permission.as_ref()));
+
+        // Explicit remote mode (`--indexed=true`, `--server`, `--endpoint`) NEVER falls back.
+        assert!(!should_fallback_to_local_scan(true, busy.as_ref()));
+        assert!(!should_fallback_to_local_scan(true, outside.as_ref()));
+        assert!(!should_fallback_to_local_scan(true, http_404.as_ref()));
+        assert!(!should_fallback_to_local_scan(true, http_503.as_ref()));
+    }
+
+    #[test]
+    fn remote_paged_tree_reports_unindexed_and_fetches_scoped_scan_issues() {
+        use std::sync::Arc;
+        use zdirstat::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+
+        struct BusyRefresh(PathBuf);
+        impl Refresh for BusyRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical_temp = dunce::canonicalize(temp.path()).unwrap();
+        let indexed_root = canonical_temp.join("indexed");
+        let sub_a = indexed_root.join("sub_a");
+        let sub_b = indexed_root.join("sub_b");
+        let unindexed_dir = canonical_temp.join("unindexed");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&unindexed_dir).unwrap();
+        std::fs::write(sub_a.join("file.txt"), b"hello").unwrap();
+
+        #[cfg(unix)]
+        let blocked_guards = {
+            use std::os::unix::fs::PermissionsExt;
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            // SAFETY: geteuid has no arguments or side effects.
+            if unsafe { libc::geteuid() } != 0 {
+                let blocked_a = sub_a.join("blocked_a");
+                let blocked_b = sub_b.join("blocked_b");
+                std::fs::create_dir(&blocked_a).unwrap();
+                std::fs::create_dir(&blocked_b).unwrap();
+                std::fs::set_permissions(&blocked_a, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                std::fs::set_permissions(&blocked_b, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                Some((RestoreMode(blocked_a), RestoreMode(blocked_b)))
+            } else {
+                None
+            }
+        };
+
+        let db = temp.path().join("index.sqlite3");
+        let index = Index::open(&db).unwrap();
+        let update = index
+            .scan(&indexed_root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+
+        // Create a subdirectory AFTER committing the index to test unindexed child under configured root.
+        let new_unindexed_sub = indexed_root.join("newly_created");
+        std::fs::create_dir(&new_unindexed_sub).unwrap();
+        std::fs::write(new_unindexed_sub.join("fresh.txt"), b"fresh").unwrap();
+
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (endpoint, handle) = server_runtime.block_on(async {
+            let api = Api::new(index.clone(), Arc::new(BusyRefresh(indexed_root.clone()))).unwrap();
+            let bound = ListenerConfig {
+                port: 0,
+                ..Default::default()
+            }
+            .bind(api)
+            .await
+            .unwrap();
+            let addr = bound.addresses()[0];
+            let task = tokio::spawn(bound.serve(std::future::pending()));
+            (format!("http://{addr}"), task)
+        });
+
+        let runtime = api_cli::runtime().unwrap();
+        let client = api::Client::new(&endpoint, None, None).unwrap();
+
+        // Scoped scan issues include only `sub_a` issues when scoped to `sub_a`,
+        // and both when scoped to `indexed_root`.
+        #[cfg(unix)]
+        if blocked_guards.is_some() {
+            let scoped_a = fetch_remote_scoped_issues(&client, &runtime, &indexed_root, &sub_a);
+            assert_eq!(scoped_a.len(), 1);
+            assert_eq!(scoped_a[0].path, sub_a.join("blocked_a"));
+
+            let scoped_root =
+                fetch_remote_scoped_issues(&client, &runtime, &indexed_root, &indexed_root);
+            assert_eq!(scoped_root.len(), 2);
+        }
+
+        // Unindexed directories (both outside root and newly created under root) return `Unindexed`.
+        let matches = command().try_get_matches_from(["tree"]).unwrap();
+        let outside_result = try_remote_paged_tree(
+            &client,
+            &runtime,
+            &matches,
+            &unindexed_dir,
+            TreeOptions::default(),
+            Appearance::default(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(outside_result, RemotePagedTree::Unindexed));
+
+        let new_sub_result = try_remote_paged_tree(
+            &client,
+            &runtime,
+            &matches,
+            &new_unindexed_sub,
+            TreeOptions::default(),
+            Appearance::default(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(new_sub_result, RemotePagedTree::Unindexed));
+
+        // Explicit `--endpoint` against an unindexed directory under a busy server returns an error
+        // (does NOT silently walk locally).
+        let explicit_matches = command()
+            .try_get_matches_from([
+                "tree",
+                "--endpoint",
+                &endpoint,
+                new_unindexed_sub.to_str().unwrap(),
+            ])
+            .unwrap();
+        let explicit_err = run(&explicit_matches, Appearance::default()).unwrap_err();
+        assert!(
+            explicit_err.to_string().contains("queue is full")
+                || explicit_err.to_string().contains("not found")
+                || explicit_err.to_string().contains("404")
+                || explicit_err.to_string().contains("outside"),
+            "unexpected explicit remote error: {explicit_err}"
+        );
+
+        // Default auto mode (`explicit_remote = false`) against the exact same busy server
+        // falls back cleanly to a local scan and returns the live contents of `new_unindexed_sub`.
+        let config = startup_config().unwrap();
+        let (fallback_tree, probe_local, catch_up) = open_server_tree(
+            &config,
+            &explicit_matches,
+            &new_unindexed_sub,
+            Glyphs::Utf8,
+            ByteMetric::Apparent,
+            TreeOptions::default(),
+            Appearance::default(),
+            ScanMode::ServerLive,
+            false,
+        )
+        .unwrap();
+        assert!(probe_local);
+        assert!(catch_up.is_none());
+        let rendered = zdirstat::tree::render_tree(&fallback_tree, RenderOptions::default());
+        assert!(
+            rendered.contains("fresh.txt"),
+            "expected local fallback tree to contain fresh.txt:\n{rendered}"
+        );
+
+        handle.abort();
+        #[cfg(unix)]
+        drop(blocked_guards);
+    }
+
+    #[test]
+    fn is_local_regular_file_distinguishes_files_from_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("single.txt");
+        std::fs::write(&file, b"content").unwrap();
+        assert!(is_local_regular_file(&file));
+        assert!(!is_local_regular_file(temp.path()));
     }
 }

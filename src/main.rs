@@ -234,6 +234,7 @@ const ROOT_ONLY_FLAGS: &[&str] = &[
     "--format",
     "--width",
     "--height",
+    "--age",
     "--root",
     "--vim-bindings",
     "--vim-keys",
@@ -312,14 +313,17 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
 
 // Prevent `.subcommand_precedence_over_arg(true)` from intercepting a positional
 // path colliding with a subcommand name (e.g. a directory named `tree`) once a
-// root-only flag has already appeared before it.
+// root-only flag has already appeared before it, and attach `=` to root value
+// flags whose value happens to equal a subcommand name.
 fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
     let mut saw_root_only_flag = false;
+    let mut saw_positional = false;
+    let mut moved_positional: Option<OsString> = None;
     let mut index = 1;
     while let Some(arg) = args.get(index) {
         let bytes = arg.as_encoded_bytes();
         if bytes == b"--" {
-            return;
+            break;
         }
         if bytes.starts_with(b"-") && bytes.len() > 1 {
             if let Some(text) = arg.to_str() {
@@ -348,26 +352,35 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
             index += 1;
             continue;
         }
-        if saw_root_only_flag
-            && arg
+        if !saw_positional {
+            let is_subcommand_name = arg
                 .to_str()
-                .is_some_and(|name| SUBCOMMAND_NAMES.contains(&name))
-        {
-            let trailing = &args[index + 1..];
-            let has_trailing_flags = !trailing.iter().any(|item| item == "--")
-                && trailing.iter().any(|item| {
-                    let item = item.as_encoded_bytes();
-                    item.starts_with(b"-") && item.len() > 1
-                });
-            if has_trailing_flags {
-                let positional = args.remove(index);
-                args.push(OsString::from("--"));
-                args.push(positional);
-            } else {
+                .is_some_and(|name| SUBCOMMAND_NAMES.contains(&name));
+            if is_subcommand_name && !saw_root_only_flag {
+                // Real subcommand invocation: do not rewrite arguments after it.
+                return;
+            }
+            saw_positional = true;
+            if saw_root_only_flag && is_subcommand_name {
+                let trailing = &args[index + 1..];
+                let has_trailing_flags = !trailing.iter().any(|item| item == "--")
+                    && trailing.iter().any(|item| {
+                        let item = item.as_encoded_bytes();
+                        item.starts_with(b"-") && item.len() > 1
+                    });
+                if has_trailing_flags {
+                    moved_positional = Some(args.remove(index));
+                    continue;
+                }
                 args.insert(index, OsString::from("--"));
+                return;
             }
         }
-        return;
+        index += 1;
+    }
+    if let Some(positional) = moved_positional {
+        args.push(OsString::from("--"));
+        args.push(positional);
     }
 }
 
@@ -1382,7 +1395,14 @@ fn dispatch(
         return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
     }
     if let Some(("tree", tree)) = matches.subcommand() {
-        return finish(tree_cli::run(tree, appearance), appearance);
+        let effective = match tree_cli::merge_root_options(matches, tree) {
+            Ok(effective) => effective,
+            Err(error) => {
+                diagnostic(appearance, StyleRole::Error, &error);
+                return ExitCode::from(2);
+            }
+        };
+        return finish(tree_cli::run(&effective, appearance), appearance);
     }
     let options = matches;
     let root = options
@@ -2611,6 +2631,16 @@ mod automatic_index_tests {
             vec!["zdirstat", "--output", "out.png", "tree"],
             vec!["zdirstat", "--output-file=out.png", "tree"],
             vec!["zdirstat", "--tui", "tree", "--colorscheme", "light"],
+            vec!["zdirstat", "--age", "birth", "tree"],
+            vec!["zdirstat", "--age=birth", "tree"],
+            vec![
+                "zdirstat",
+                "--age",
+                "birth",
+                "tree",
+                "--output-file",
+                "tree",
+            ],
         ] {
             let normalized = normalize(&args);
             let parsed = command()
@@ -2626,6 +2656,101 @@ mod automatic_index_tests {
                 "expected positional path 'tree' for {args:?} -> {normalized:?}"
             );
         }
+
+        // Trailing value-flag collision is ALSO attached with `=` after moving positional `tree`.
+        let tui_both = normalize(&["zdirstat", "--tui", "tree", "--output-file", "tree"]);
+        assert_eq!(
+            tui_both,
+            ["zdirstat", "--tui", "--output-file=tree", "--", "tree"]
+        );
+
+        let age_both = normalize(&[
+            "zdirstat",
+            "--age",
+            "birth",
+            "tree",
+            "--output-file",
+            "tree",
+        ]);
+        assert_eq!(
+            age_both,
+            [
+                "zdirstat",
+                "--age",
+                "birth",
+                "--output-file=tree",
+                "--",
+                "tree"
+            ]
+        );
+        let parsed = command().try_get_matches_from(&age_both).unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert_eq!(
+            parsed.get_one::<String>("age").map(String::as_str),
+            Some("birth")
+        );
+        assert_eq!(
+            parsed.get_one::<PathBuf>("output-file"),
+            Some(&PathBuf::from("tree"))
+        );
+        assert_eq!(
+            parsed.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("tree"))
+        );
+
+        // Trailing value-flag collision after a non-colliding positional path is also attached.
+        let dot_output = normalize(&["zdirstat", ".", "--output-file", "tree"]);
+        assert_eq!(dot_output, ["zdirstat", ".", "--output-file=tree"]);
+        let parsed = command().try_get_matches_from(&dot_output).unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert_eq!(parsed.get_one::<PathBuf>("path"), Some(&PathBuf::from(".")));
+        assert_eq!(
+            parsed.get_one::<PathBuf>("output-file"),
+            Some(&PathBuf::from("tree"))
+        );
+
+        // Shared flags placed before `tree` are forwarded cleanly into `tree` options.
+        let pre_tree = normalize(&[
+            "zdirstat",
+            "--indexed=false",
+            "--glyphs",
+            "ascii",
+            "--metric",
+            "apparent",
+            "--scan-method",
+            "walk",
+            "--color",
+            "always",
+            "tree",
+            ".",
+        ]);
+        let parsed = command().try_get_matches_from(&pre_tree).unwrap();
+        let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
+        assert_eq!(sub_name, "tree");
+        let effective = tree_cli::merge_root_options(&parsed, sub).unwrap();
+        assert_eq!(effective.get_one::<bool>("indexed"), Some(&false));
+        assert_eq!(
+            effective.get_one::<String>("glyphs").map(String::as_str),
+            Some("ascii")
+        );
+        assert_eq!(
+            effective.get_one::<String>("metric").map(String::as_str),
+            Some("apparent")
+        );
+        assert_eq!(
+            effective
+                .get_one::<String>("scan-method")
+                .map(String::as_str),
+            Some("walk")
+        );
+        assert_eq!(
+            effective.get_one::<String>("color").map(String::as_str),
+            Some("always")
+        );
+        assert_eq!(
+            effective.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("."))
+        );
 
         // Flag values that happen to equal a subcommand name are attached with `=`
         // so `.subcommand_precedence_over_arg(true)` does not intercept the value.
@@ -2672,26 +2797,37 @@ mod automatic_index_tests {
             );
         }
         for arg in cmd.get_arguments() {
-            if arg.is_positional()
-                || !arg.get_action().takes_values()
-                || arg.is_require_equals_set()
-            {
+            if arg.is_positional() {
                 continue;
             }
             if let Some(long) = arg.get_long() {
                 let flag = format!("--{long}");
                 assert!(
-                    ROOT_VALUE_FLAGS.contains(&flag.as_str()),
-                    "value-taking root flag {flag} missing from ROOT_VALUE_FLAGS"
+                    ROOT_ONLY_FLAGS.contains(&flag.as_str())
+                        || tree_cli::SHARED_ROOT_FLAGS.contains(&long),
+                    "root flag {flag} must be listed in either ROOT_ONLY_FLAGS or tree_cli::SHARED_ROOT_FLAGS"
                 );
+                if arg.get_action().takes_values() && !arg.is_require_equals_set() {
+                    assert!(
+                        ROOT_VALUE_FLAGS.contains(&flag.as_str()),
+                        "value-taking root flag {flag} missing from ROOT_VALUE_FLAGS"
+                    );
+                }
             }
             if let Some(aliases) = arg.get_visible_aliases() {
                 for alias in aliases {
                     let flag = format!("--{alias}");
                     assert!(
-                        ROOT_VALUE_FLAGS.contains(&flag.as_str()),
-                        "value-taking root alias {flag} missing from ROOT_VALUE_FLAGS"
+                        ROOT_ONLY_FLAGS.contains(&flag.as_str())
+                            || tree_cli::SHARED_ROOT_FLAGS.contains(&alias),
+                        "root alias {flag} must be listed in either ROOT_ONLY_FLAGS or tree_cli::SHARED_ROOT_FLAGS"
                     );
+                    if arg.get_action().takes_values() && !arg.is_require_equals_set() {
+                        assert!(
+                            ROOT_VALUE_FLAGS.contains(&flag.as_str()),
+                            "value-taking root alias {flag} missing from ROOT_VALUE_FLAGS"
+                        );
+                    }
                 }
             }
         }
