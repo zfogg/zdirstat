@@ -41,7 +41,7 @@ mod process_log;
 mod query_cli;
 mod service_cli;
 
-fn ntfs_flag(default: bool) -> Arg {
+pub(crate) fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
         .long("scan-method")
         .value_name("METHOD")
@@ -63,10 +63,24 @@ pub(crate) fn resolve_scan_method_mft(options: &ArgMatches, path: &Path) -> bool
     }
 }
 
-fn resolve_requested_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
+pub(crate) fn resolve_requested_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
     match local_input::expand_home(path) {
         Ok(expanded) => resolve_scan_method_mft(options, &expanded),
         Err(_) => resolve_scan_method_mft(options, path),
+    }
+}
+
+pub(crate) fn resolve_glyphs(
+    explicit: Option<&str>,
+    is_default: bool,
+    is_tty: bool,
+    supports_utf8: bool,
+) -> Glyphs {
+    match explicit {
+        Some("ascii") => Glyphs::Ascii,
+        Some("auto") if is_tty && !supports_utf8 => Glyphs::Ascii,
+        _ if is_default && is_tty && !supports_utf8 => Glyphs::Ascii,
+        _ => Glyphs::Utf8,
     }
 }
 
@@ -116,12 +130,7 @@ fn command() -> Command {
                 .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
                 .requires("tui")
                 .help("Maximum TUI frames per second (capped at 20) [default: 20]"),
-            Arg::new("refresh-index")
-                .long("refresh-index")
-                .action(ArgAction::SetTrue)
-                .requires("indexed")
-                .conflicts_with_all(["view", "volumes"])
-                .help("Force a full refresh before using indexed data"),
+            api_cli::refresh_index_arg(true),
             Arg::new("local-file-actions")
                 .long("local-file-actions")
                 .action(ArgAction::SetTrue)
@@ -210,6 +219,71 @@ fn command() -> Command {
         .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
 }
 
+const SUBCOMMAND_NAMES: &[&str] = &[
+    "server", "config", "daemon", "service", "index", "cleanup", "tree",
+];
+
+const ROOT_ONLY_FLAGS: &[&str] = &[
+    "--tui",
+    "--volumes",
+    "--view",
+    "--output-file",
+    "--output",
+    "--format",
+    "--width",
+    "--height",
+    "--root",
+    "--vim-bindings",
+    "--vim-keys",
+    "--no-mouse",
+    "--read-only",
+    "--fps",
+    "--local-file-actions",
+    "--trust-local-cleanup-index",
+    "--trust-local-cleanup-root",
+    "--disk-image",
+    "--config",
+    "--trust-repo-config",
+    "--query",
+    "--filter",
+    "--limit",
+    "--cursor",
+    "--results",
+    "--scan",
+];
+
+const ROOT_VALUE_FLAGS: &[&str] = &[
+    "--scan",
+    "--scan-method",
+    "--fps",
+    "--trust-local-cleanup-root",
+    "--root",
+    "--disk-image",
+    "--config",
+    "--output-file",
+    "--output",
+    "--format",
+    "--width",
+    "--height",
+    "--metric",
+    "--age",
+    "--glyphs",
+    "--colorscheme",
+    "--color",
+    "--server",
+    "--endpoint",
+    "--api-token-file",
+    "--api-ca-file",
+    "--api-config",
+    "--view",
+    "--index-file",
+    "--query",
+    "--filter",
+    "--limit",
+    "--cursor",
+    "--results",
+];
+
 // Keep the former explicit scan forms. Without --scan, render and tui can
 // be positional paths like any other name.
 fn normalize_compatibility(args: &mut Vec<OsString>) {
@@ -231,6 +305,67 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
         } else {
             args.remove(1);
         }
+    }
+}
+
+// Prevent `.subcommand_precedence_over_arg(true)` from intercepting a positional
+// path colliding with a subcommand name (e.g. a directory named `tree`) once a
+// root-only flag has already appeared before it.
+fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
+    let mut saw_root_only_flag = false;
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let bytes = arg.as_encoded_bytes();
+        if bytes == b"--" {
+            return;
+        }
+        if bytes.starts_with(b"-") && bytes.len() > 1 {
+            if let Some(text) = arg.to_str() {
+                let (flag, has_attached_value) = text
+                    .split_once('=')
+                    .map_or((text, false), |(flag, _)| (flag, true));
+                if ROOT_ONLY_FLAGS.contains(&flag) {
+                    saw_root_only_flag = true;
+                }
+                if !has_attached_value && ROOT_VALUE_FLAGS.contains(&flag) {
+                    if let Some(value) = args.get(index + 1).and_then(|value| value.to_str())
+                        && SUBCOMMAND_NAMES.contains(&value)
+                    {
+                        let mut attached = OsString::from(flag);
+                        attached.push("=");
+                        attached.push(value);
+                        args[index] = attached;
+                        args.remove(index + 1);
+                        index += 1;
+                    } else {
+                        index += 2;
+                    }
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if saw_root_only_flag
+            && arg
+                .to_str()
+                .is_some_and(|name| SUBCOMMAND_NAMES.contains(&name))
+        {
+            let trailing = &args[index + 1..];
+            let has_trailing_flags = !trailing.iter().any(|item| item == "--")
+                && trailing.iter().any(|item| {
+                    let item = item.as_encoded_bytes();
+                    item.starts_with(b"-") && item.len() > 1
+                });
+            if has_trailing_flags {
+                let positional = args.remove(index);
+                args.push(OsString::from("--"));
+                args.push(positional);
+            } else {
+                args.insert(index, OsString::from("--"));
+            }
+        }
+        return;
     }
 }
 
@@ -328,7 +463,7 @@ impl<'a> Output<'a> {
     }
 }
 
-fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
+pub(crate) fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
     let root = snapshot.root();
     if root.coverage != Coverage::Complete {
         diagnostic(
@@ -362,7 +497,7 @@ fn escape_controls(message: &str) -> String {
     safe_message
 }
 
-fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+pub(crate) fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
     let safe_message = escape_controls(message);
     process_log::record(&format!("error: {safe_message}"));
     let stderr = io::stderr();
@@ -652,7 +787,7 @@ struct DirectRender<'a> {
     appearance: Appearance,
 }
 
-fn select_direct_server(
+pub(crate) fn select_direct_server(
     config: &zdirstat::config::Config,
     options: &ArgMatches,
     root: &Path,
@@ -930,7 +1065,7 @@ fn local_index_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool
     false
 }
 
-fn direct_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn direct_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(cause) = current {
         if matches!(
@@ -1011,6 +1146,7 @@ fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
     let tls_password = api_cli::redact_password(&mut args);
     normalize_compatibility(&mut args);
+    normalize_positional_subcommand_collision(&mut args);
     let appearance = appearance(&args);
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -1161,7 +1297,7 @@ fn launch(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanMode {
+pub(crate) enum ScanMode {
     LocalScan,
     LocalExisting,
     ServerExisting,
@@ -1170,7 +1306,7 @@ enum ScanMode {
     ServerLive,
 }
 
-fn select_scan_mode(
+pub(crate) fn select_scan_mode(
     explicit: Option<bool>,
     server: bool,
     local_database: bool,
@@ -1255,19 +1391,13 @@ fn dispatch(
         Some("birth") => AgeSource::Birth,
         _ => AgeSource::Modification,
     };
-    let glyphs = match options.get_one::<String>("glyphs").map(String::as_str) {
-        Some("ascii") => Glyphs::Ascii,
-        _ if (options.get_flag("tui")
-            || (options.get_one::<PathBuf>("output-file").is_none()
-                && io::stdout().is_terminal()))
-            && options.value_source("glyphs")
-                == Some(clap_builder::parser::ValueSource::DefaultValue)
-            && !zdirstat::util::terminal::supports_utf8() =>
-        {
-            Glyphs::Ascii
-        }
-        _ => Glyphs::Utf8,
-    };
+    let glyphs = resolve_glyphs(
+        options.get_one::<String>("glyphs").map(String::as_str),
+        options.value_source("glyphs") == Some(clap_builder::parser::ValueSource::DefaultValue),
+        options.get_flag("tui")
+            || (options.get_one::<PathBuf>("output-file").is_none() && io::stdout().is_terminal()),
+        zdirstat::util::terminal::supports_utf8(),
+    );
     let map_options = tui::Options {
         metric,
         age_source,
@@ -2381,5 +2511,210 @@ mod automatic_index_tests {
         );
         assert_eq!(super::cli_map_size((80, 24), false), (80, 24));
         assert_eq!(super::cli_map_size((1, 24), true), (0, 24));
+    }
+
+    #[test]
+    fn resolve_glyphs_covers_explicit_and_auto_terminal_modes() {
+        assert_eq!(
+            resolve_glyphs(Some("ascii"), false, true, true),
+            Glyphs::Ascii
+        );
+        assert_eq!(
+            resolve_glyphs(Some("ascii"), false, false, false),
+            Glyphs::Ascii
+        );
+        assert_eq!(
+            resolve_glyphs(Some("utf8"), false, true, false),
+            Glyphs::Utf8
+        );
+        assert_eq!(resolve_glyphs(Some("utf8"), true, true, true), Glyphs::Utf8);
+        assert_eq!(
+            resolve_glyphs(Some("utf8"), true, true, false),
+            Glyphs::Ascii
+        );
+        assert_eq!(
+            resolve_glyphs(Some("utf8"), true, false, false),
+            Glyphs::Utf8
+        );
+        assert_eq!(resolve_glyphs(None, true, true, true), Glyphs::Utf8);
+        assert_eq!(resolve_glyphs(None, true, true, false), Glyphs::Ascii);
+        assert_eq!(resolve_glyphs(None, true, false, false), Glyphs::Utf8);
+        assert_eq!(
+            resolve_glyphs(Some("auto"), false, true, false),
+            Glyphs::Ascii
+        );
+        assert_eq!(
+            resolve_glyphs(Some("auto"), false, true, true),
+            Glyphs::Utf8
+        );
+        assert_eq!(
+            resolve_glyphs(Some("auto"), false, false, false),
+            Glyphs::Utf8
+        );
+    }
+
+    fn command_with_mock_tree() -> Command {
+        command().subcommand(
+            Command::new("tree")
+                .arg(Arg::new("path").value_parser(PathBufValueParser::new()))
+                .arg(
+                    Arg::new("depth")
+                        .long("depth")
+                        .value_parser(clap_builder::value_parser!(usize)),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_parser(clap_builder::value_parser!(usize)),
+                ),
+        )
+    }
+
+    fn normalize(args: &[&str]) -> Vec<OsString> {
+        let mut owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+        normalize_compatibility(&mut owned);
+        normalize_positional_subcommand_collision(&mut owned);
+        owned
+    }
+
+    #[test]
+    fn positional_subcommand_collision_disambiguates_root_flags_without_breaking_subcommands() {
+        // Subcommand invocations are NOT rewritten.
+        let tree_dot = normalize(&["zdirstat", "tree", "."]);
+        assert_eq!(tree_dot, ["zdirstat", "tree", "."]);
+        let parsed = command_with_mock_tree()
+            .try_get_matches_from(&tree_dot)
+            .unwrap();
+        let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
+        assert_eq!(sub_name, "tree");
+        assert_eq!(sub.get_one::<PathBuf>("path"), Some(&PathBuf::from(".")));
+
+        let tree_flags = normalize(&["zdirstat", "tree", "--depth", "3", "--limit", "20"]);
+        assert_eq!(
+            tree_flags,
+            ["zdirstat", "tree", "--depth", "3", "--limit", "20"]
+        );
+        let parsed = command_with_mock_tree()
+            .try_get_matches_from(&tree_flags)
+            .unwrap();
+        let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
+        assert_eq!(sub_name, "tree");
+        assert_eq!(sub.get_one::<usize>("depth"), Some(&3));
+        assert_eq!(sub.get_one::<usize>("limit"), Some(&20));
+
+        // Shared presentation flags before a subcommand are NOT rewritten and still parse cleanly.
+        let color_tree = normalize(&["zdirstat", "--color", "always", "tree", "."]);
+        assert_eq!(color_tree, ["zdirstat", "--color", "always", "tree", "."]);
+        let parsed = command_with_mock_tree()
+            .try_get_matches_from(&color_tree)
+            .unwrap();
+        assert_eq!(
+            parsed.get_one::<String>("color").map(String::as_str),
+            Some("always")
+        );
+        let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
+        assert_eq!(sub_name, "tree");
+        assert_eq!(sub.get_one::<PathBuf>("path"), Some(&PathBuf::from(".")));
+
+        // Root-only flags commit the invocation to the root command, so a colliding
+        // directory name like `tree` is parsed as positional PATH.
+        for args in [
+            vec!["zdirstat", "--tui", "--vim-bindings", "tree"],
+            vec!["zdirstat", "--tui", "--vim-bindings=true", "tree"],
+            vec!["zdirstat", "--tui", "--vim-keys=false", "tree"],
+            vec!["zdirstat", "--tui", "tree"],
+            vec!["zdirstat", "--tui", "--color", "always", "tree"],
+            vec!["zdirstat", "--output-file", "out.png", "tree"],
+            vec!["zdirstat", "--output", "out.png", "tree"],
+            vec!["zdirstat", "--output-file=out.png", "tree"],
+            vec!["zdirstat", "--tui", "tree", "--colorscheme", "light"],
+        ] {
+            let normalized = normalize(&args);
+            let parsed = command_with_mock_tree()
+                .try_get_matches_from(&normalized)
+                .unwrap_or_else(|error| panic!("failed for {args:?} -> {normalized:?}: {error}"));
+            assert!(
+                parsed.subcommand().is_none(),
+                "expected root command for {args:?} -> {normalized:?}"
+            );
+            assert_eq!(
+                parsed.get_one::<PathBuf>("path"),
+                Some(&PathBuf::from("tree")),
+                "expected positional path 'tree' for {args:?} -> {normalized:?}"
+            );
+        }
+
+        // Flag values that happen to equal a subcommand name are attached with `=`
+        // so `.subcommand_precedence_over_arg(true)` does not intercept the value.
+        let value_collision = normalize(&["zdirstat", "--output-file", "tree"]);
+        assert_eq!(value_collision, ["zdirstat", "--output-file=tree"]);
+        let parsed = command_with_mock_tree()
+            .try_get_matches_from(&value_collision)
+            .unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert_eq!(
+            parsed.get_one::<PathBuf>("output-file"),
+            Some(&PathBuf::from("tree"))
+        );
+        assert_eq!(parsed.get_one::<PathBuf>("path"), None);
+
+        // Both a flag value and a positional path named `tree` work together.
+        let both_collision = normalize(&["zdirstat", "--output-file", "tree", "tree"]);
+        assert_eq!(
+            both_collision,
+            ["zdirstat", "--output-file=tree", "--", "tree"]
+        );
+        let parsed = command_with_mock_tree()
+            .try_get_matches_from(&both_collision)
+            .unwrap();
+        assert!(parsed.subcommand().is_none());
+        assert_eq!(
+            parsed.get_one::<PathBuf>("output-file"),
+            Some(&PathBuf::from("tree"))
+        );
+        assert_eq!(
+            parsed.get_one::<PathBuf>("path"),
+            Some(&PathBuf::from("tree"))
+        );
+
+        // An existing `--` terminator is preserved as-is.
+        let already_terminated = normalize(&["zdirstat", "--tui", "--", "tree"]);
+        assert_eq!(already_terminated, ["zdirstat", "--tui", "--", "tree"]);
+    }
+
+    #[test]
+    fn root_value_flags_and_subcommands_stay_in_sync_with_command() {
+        let cmd = command();
+        for subcommand in cmd.get_subcommands() {
+            assert!(
+                SUBCOMMAND_NAMES.contains(&subcommand.get_name()),
+                "subcommand {:?} missing from SUBCOMMAND_NAMES",
+                subcommand.get_name()
+            );
+        }
+        for arg in cmd.get_arguments() {
+            if arg.is_positional()
+                || !arg.get_action().takes_values()
+                || arg.is_require_equals_set()
+            {
+                continue;
+            }
+            if let Some(long) = arg.get_long() {
+                let flag = format!("--{long}");
+                assert!(
+                    ROOT_VALUE_FLAGS.contains(&flag.as_str()),
+                    "value-taking root flag {flag} missing from ROOT_VALUE_FLAGS"
+                );
+            }
+            if let Some(aliases) = arg.get_visible_aliases() {
+                for alias in aliases {
+                    let flag = format!("--{alias}");
+                    assert!(
+                        ROOT_VALUE_FLAGS.contains(&flag.as_str()),
+                        "value-taking root alias {flag} missing from ROOT_VALUE_FLAGS"
+                    );
+                }
+            }
+        }
     }
 }
