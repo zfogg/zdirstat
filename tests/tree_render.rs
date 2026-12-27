@@ -1168,7 +1168,9 @@ fn walk_and_local_sqlite_index_render_byte_for_byte_identical_output() {
     // Source B: persistent SQLite Index + IndexReadTreeSource
     let db_path = temp.path().join("parity.sqlite3");
     let index = Index::open(&db_path).unwrap();
-    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let update = index
+        .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+        .unwrap();
     index.commit(&[update]).unwrap();
 
     let read = index.read().unwrap();

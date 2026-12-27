@@ -497,6 +497,11 @@ fn push_bar_spans(
         Bytes::Partial(value) => (value, warning_style),
     };
 
+    if root_total.is_none() && value > 0 {
+        spans.push(Span::new(plain, " ".repeat(bar_width)));
+        return;
+    }
+
     let ratio = match root_total {
         Some(total) if total > 0 => (value as f64 / total as f64).clamp(0.0, 1.0),
         _ => 0.0,
@@ -635,7 +640,10 @@ fn entry_name(path: &Path, glyphs: Glyphs) -> String {
 
 fn is_hardlink_alias(entry: &Entry, metric: ByteMetric) -> bool {
     entry.kind == EntryKind::File
-        && entry.subtree_bytes.get(metric) == Bytes::Known(0)
+        && matches!(
+            entry.subtree_bytes.get(metric),
+            Bytes::Known(0) | Bytes::Partial(0)
+        )
         && matches!(
             entry.observed_bytes.get(metric),
             Bytes::Known(n) | Bytes::Partial(n) if n > 0
@@ -1902,5 +1910,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hardlink_alias_matches_partial_zero_and_excludes_unknown() {
+        let root = make_entry(
+            1,
+            None,
+            "root",
+            EntryKind::Directory,
+            known(0, 0),
+            ByteSizes {
+                apparent: Bytes::Partial(100),
+                allocated: Bytes::Partial(100),
+            },
+        );
+        let partial_alias = make_entry(
+            2,
+            Some(1),
+            "root/partial_alias.bin",
+            EntryKind::File,
+            ByteSizes {
+                apparent: Bytes::Partial(64),
+                allocated: Bytes::Partial(64),
+            },
+            ByteSizes {
+                apparent: Bytes::Partial(0),
+                allocated: Bytes::Partial(0),
+            },
+        );
+        let unknown_subtree = make_entry(
+            3,
+            Some(1),
+            "root/provisional.bin",
+            EntryKind::File,
+            known(64, 64),
+            ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            },
+        );
+        let empty_partial = make_entry(
+            4,
+            Some(1),
+            "root/empty_partial.bin",
+            EntryKind::File,
+            ByteSizes {
+                apparent: Bytes::Partial(0),
+                allocated: Bytes::Partial(0),
+            },
+            ByteSizes {
+                apparent: Bytes::Partial(0),
+                allocated: Bytes::Partial(0),
+            },
+        );
+
+        assert!(is_hardlink_alias(&partial_alias, ByteMetric::Allocated));
+        assert!(is_hardlink_alias(&partial_alias, ByteMetric::Apparent));
+        assert!(!is_hardlink_alias(&unknown_subtree, ByteMetric::Allocated));
+        assert!(!is_hardlink_alias(&unknown_subtree, ByteMetric::Apparent));
+        assert!(!is_hardlink_alias(&empty_partial, ByteMetric::Allocated));
+
+        let tree = BoundedTree {
+            root: root.clone(),
+            root_display_path: PathBuf::from("root"),
+            requested_metric: ByteMetric::Allocated,
+            effective_metric: ByteMetric::Allocated,
+            sort: TreeSort::Name,
+            max_depth: 1,
+            limit: 10,
+            lines: vec![
+                TreeLine {
+                    depth: 0,
+                    ancestors_continue: vec![],
+                    is_last: true,
+                    kind: TreeLineKind::Entry {
+                        entry: root,
+                        display_path: PathBuf::from("root"),
+                        expanded: true,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: false,
+                    kind: TreeLineKind::Entry {
+                        entry: partial_alias,
+                        display_path: PathBuf::from("root/partial_alias.bin"),
+                        expanded: false,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: false,
+                    kind: TreeLineKind::Entry {
+                        entry: unknown_subtree,
+                        display_path: PathBuf::from("root/provisional.bin"),
+                        expanded: false,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: true,
+                    kind: TreeLineKind::Entry {
+                        entry: empty_partial,
+                        display_path: PathBuf::from("root/empty_partial.bin"),
+                        expanded: false,
+                    },
+                },
+            ],
+        };
+
+        let output = render_tree(&tree, RenderOptions::default());
+        let lines: Vec<&str> = output.lines().collect();
+        assert!(
+            lines[2].ends_with("partial_alias.bin (hardlink)"),
+            "expected (hardlink) on Bytes::Partial(0) alias, got: {:?}",
+            lines[2]
+        );
+        assert!(
+            !lines[3].contains("(hardlink)"),
+            "Bytes::Unknown subtree must not be labeled as hardlink, got: {:?}",
+            lines[3]
+        );
+        assert!(
+            !lines[4].contains("(hardlink)"),
+            "0 B observed file must not be labeled as hardlink, got: {:?}",
+            lines[4]
+        );
+    }
+
+    #[test]
+    fn unknown_root_total_renders_blank_bar_for_nonzero_children_and_empty_track_for_zero() {
+        let root = make_entry(
+            1,
+            None,
+            "unknown_root",
+            EntryKind::Directory,
+            known(0, 0),
+            ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            },
+        );
+        let known_nonzero = make_entry(
+            2,
+            Some(1),
+            "unknown_root/known.bin",
+            EntryKind::File,
+            known(128, 128),
+            known(128, 128),
+        );
+        let partial_nonzero = make_entry(
+            3,
+            Some(1),
+            "unknown_root/partial.bin",
+            EntryKind::File,
+            ByteSizes {
+                apparent: Bytes::Partial(64),
+                allocated: Bytes::Partial(64),
+            },
+            ByteSizes {
+                apparent: Bytes::Partial(64),
+                allocated: Bytes::Partial(64),
+            },
+        );
+        let known_zero = make_entry(
+            4,
+            Some(1),
+            "unknown_root/empty.bin",
+            EntryKind::File,
+            known(0, 0),
+            known(0, 0),
+        );
+
+        let tree = BoundedTree {
+            root: root.clone(),
+            root_display_path: PathBuf::from("unknown_root"),
+            requested_metric: ByteMetric::Allocated,
+            effective_metric: ByteMetric::Allocated,
+            sort: TreeSort::Name,
+            max_depth: 1,
+            limit: 10,
+            lines: vec![
+                TreeLine {
+                    depth: 0,
+                    ancestors_continue: vec![],
+                    is_last: true,
+                    kind: TreeLineKind::Entry {
+                        entry: root,
+                        display_path: PathBuf::from("unknown_root"),
+                        expanded: true,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: false,
+                    kind: TreeLineKind::Entry {
+                        entry: known_nonzero,
+                        display_path: PathBuf::from("unknown_root/known.bin"),
+                        expanded: false,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: false,
+                    kind: TreeLineKind::Entry {
+                        entry: partial_nonzero,
+                        display_path: PathBuf::from("unknown_root/partial.bin"),
+                        expanded: false,
+                    },
+                },
+                TreeLine {
+                    depth: 1,
+                    ancestors_continue: vec![],
+                    is_last: true,
+                    kind: TreeLineKind::Entry {
+                        entry: known_zero,
+                        display_path: PathBuf::from("unknown_root/empty.bin"),
+                        expanded: false,
+                    },
+                },
+            ],
+        };
+
+        let utf8 = render_tree(&tree, RenderOptions::default());
+        let utf8_lines: Vec<&str> = utf8.lines().collect();
+        assert_eq!(
+            utf8_lines[1],
+            " unavailable     ?                📂 unknown_root/"
+        );
+        assert_eq!(
+            utf8_lines[2],
+            "       128 B     -                ├── 📄 known.bin"
+        );
+        assert_eq!(
+            utf8_lines[3],
+            "64 B partial     -                ├── 📄 partial.bin"
+        );
+        assert_eq!(
+            utf8_lines[4],
+            "         0 B     -  ░░░░░░░░░░░░  └── 📄 empty.bin"
+        );
+
+        let ascii = render_tree(
+            &tree,
+            RenderOptions {
+                glyphs: Glyphs::Ascii,
+                ..RenderOptions::default()
+            },
+        );
+        assert!(ascii.is_ascii());
+        let ascii_lines: Vec<&str> = ascii.lines().collect();
+        assert_eq!(
+            ascii_lines[1],
+            " unavailable     ?                unknown_root/"
+        );
+        assert_eq!(
+            ascii_lines[2],
+            "       128 B     -                |-- known.bin"
+        );
+        assert_eq!(
+            ascii_lines[3],
+            "64 B partial     -                |-- partial.bin"
+        );
+        assert_eq!(
+            ascii_lines[4],
+            "         0 B     -  ------------  `-- empty.bin"
+        );
     }
 }
