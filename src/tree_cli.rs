@@ -528,26 +528,34 @@ fn should_fallback_to_local_scan(
     let mut current = Some(error);
     while let Some(cause) = current {
         if let Some(api_error) = cause.downcast_ref::<api::Error>() {
-            return matches!(
-                api_error,
+            return match api_error {
+                api::Error::Response {
+                    status: 403,
+                    message,
+                    ..
+                } => message.contains("outside"),
                 api::Error::Response {
                     status: 404 | 429 | 503,
                     ..
-                } | api::Error::Transport(_)
-                    | api::Error::Timeout
-                    | api::Error::Disconnected
-            );
+                }
+                | api::Error::Transport(_)
+                | api::Error::Timeout
+                | api::Error::Disconnected => true,
+                _ => false,
+            };
         }
         current = cause.source();
     }
     let message = error.to_string();
     message.contains("indexed refresh queue is full")
         || message.contains("outside the service's")
+        || message.contains("outside the configured refresh scope")
         || message.contains("no committed index exists")
         || message.contains("was not found")
-        || message.contains("HTTP 404")
-        || message.contains("HTTP 429")
-        || message.contains("HTTP 503")
+        || message.contains("API returned 404:")
+        || message.contains("API returned 429:")
+        || message.contains("API returned 503:")
+        || message.contains("Start zdirstat server or your installed zdirstat daemon")
         || message.contains("timed out waiting for the first committed scan")
 }
 
@@ -1436,32 +1444,128 @@ mod tests {
 
     #[test]
     fn should_fallback_to_local_scan_distinguishes_auto_and_explicit_remote_modes() {
+        let client = api::Client::new("http://127.0.0.1:8118", None, None).unwrap();
+
         let busy: FrameError = "indexed refresh queue is full for \"/tmp/x\"; retry later".into();
         let outside: FrameError = "path is outside the service's indexed roots".into();
-        let http_404: FrameError = Box::new(api::Error::Response {
+        let typed_403_outside: FrameError = Box::new(api::Error::Response {
+            status: 403,
+            code: "forbidden".into(),
+            message: "root is outside the configured refresh scope".into(),
+        });
+        let typed_403_auth: FrameError = Box::new(api::Error::Response {
+            status: 403,
+            code: "forbidden".into(),
+            message: "invalid bearer token".into(),
+        });
+        let typed_404: FrameError = Box::new(api::Error::Response {
             status: 404,
             code: "not_found".into(),
             message: "not found".into(),
         });
-        let http_503: FrameError = Box::new(api::Error::Response {
+        let typed_503: FrameError = Box::new(api::Error::Response {
             status: 503,
             code: "busy".into(),
             message: "busy".into(),
         });
+
+        // Real `api_cli::connect_error`-formatted strings (matching what `try_remote_paged_tree`
+        // and `api_cli::open` actually return as `FrameError`).
+        let connected_403_outside: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Response {
+                status: 403,
+                code: "forbidden".into(),
+                message: "root is outside the configured refresh scope".into(),
+            },
+        )
+        .into();
+        let connected_403_auth: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Response {
+                status: 403,
+                code: "forbidden".into(),
+                message: "invalid bearer token".into(),
+            },
+        )
+        .into();
+        let connected_404: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Response {
+                status: 404,
+                code: "not_found".into(),
+                message: "missing".into(),
+            },
+        )
+        .into();
+        let connected_429: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Response {
+                status: 429,
+                code: "busy".into(),
+                message: "rate limited".into(),
+            },
+        )
+        .into();
+        let connected_503: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Response {
+                status: 503,
+                code: "busy".into(),
+                message: "service unavailable".into(),
+            },
+        )
+        .into();
+        let connected_transport: FrameError = api_cli::connect_error(
+            &client,
+            api::Error::Transport(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            )),
+        )
+        .into();
+        let connected_timeout: FrameError =
+            api_cli::connect_error(&client, api::Error::Timeout).into();
+        let connected_disconnected: FrameError =
+            api_cli::connect_error(&client, api::Error::Disconnected).into();
         let permission: FrameError = "permission denied reading local path".into();
 
-        // Auto mode falls back on unindexed/outside-scope/busy/queue-full/404/503 errors.
-        assert!(should_fallback_to_local_scan(false, busy.as_ref()));
-        assert!(should_fallback_to_local_scan(false, outside.as_ref()));
-        assert!(should_fallback_to_local_scan(false, http_404.as_ref()));
-        assert!(should_fallback_to_local_scan(false, http_503.as_ref()));
-        assert!(!should_fallback_to_local_scan(false, permission.as_ref()));
+        let fallback_cases: [&FrameError; 12] = [
+            &busy,
+            &outside,
+            &typed_403_outside,
+            &typed_404,
+            &typed_503,
+            &connected_403_outside,
+            &connected_404,
+            &connected_429,
+            &connected_503,
+            &connected_transport,
+            &connected_timeout,
+            &connected_disconnected,
+        ];
 
-        // Explicit remote mode (`--indexed=true`, `--server`, `--endpoint`) NEVER falls back.
-        assert!(!should_fallback_to_local_scan(true, busy.as_ref()));
-        assert!(!should_fallback_to_local_scan(true, outside.as_ref()));
-        assert!(!should_fallback_to_local_scan(true, http_404.as_ref()));
-        assert!(!should_fallback_to_local_scan(true, http_503.as_ref()));
+        // Auto mode falls back on unindexed/outside-scope/busy/queue-full/404/429/503/transport errors.
+        for error in fallback_cases {
+            assert!(
+                should_fallback_to_local_scan(false, error.as_ref()),
+                "auto mode should fall back for: {error}"
+            );
+            // Explicit remote mode (`--indexed=true`, `--server`, `--endpoint`) NEVER falls back.
+            assert!(
+                !should_fallback_to_local_scan(true, error.as_ref()),
+                "explicit remote mode must not fall back for: {error}"
+            );
+        }
+
+        // Unrelated errors (local permission denied, auth 403) do NOT trigger fallback.
+        for error in [&permission, &typed_403_auth, &connected_403_auth] {
+            assert!(
+                !should_fallback_to_local_scan(false, error.as_ref()),
+                "auto mode must not fall back for: {error}"
+            );
+            assert!(!should_fallback_to_local_scan(true, error.as_ref()));
+        }
     }
 
     #[test]
