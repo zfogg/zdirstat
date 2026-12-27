@@ -904,14 +904,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .indexed_roots
             .unwrap_or((self.root_index, self.local_roots.len()));
         let multiple = root_count > 1;
-        let mut root_label = if multiple && root.id == self.snapshot.root().id {
+        let root_label = if multiple && root.id == self.snapshot.root().id {
             format!("[{} selected]", root_count)
         } else {
             root_path.clone()
         };
-        if self.elevated {
-            root_label.push_str(" (elevated privileges)");
-        }
         if area.height == 1 {
             let (root_area, active_area) = if area.width >= 12 {
                 let half = area.width / 2;
@@ -922,12 +919,26 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             } else {
                 (Rect::default(), area)
             };
-            path_header(buf, root_area, "Root ", &root_label, colors.base);
+            root_header(
+                buf,
+                root_area,
+                "Root ",
+                &root_label,
+                self.elevated,
+                colors.base,
+            );
             path_header(buf, active_area, selected, &path, colors.focus);
             self.painted = painted;
             return Ok(());
         }
-        path_header(buf, row(area, 0), "Root ", &root_label, colors.base);
+        root_header(
+            buf,
+            row(area, 0),
+            "Root ",
+            &root_label,
+            self.elevated,
+            colors.base,
+        );
         path_header(buf, row(area, 1), selected, &path, colors.focus);
         let mut header_row = 2;
         if multiple && header_row < regions.header {
@@ -2473,6 +2484,39 @@ fn text(buf: &mut Buffer, area: Rect, value: impl Into<Line<'static>>, style: St
     value.into().style(style).render(area, buf);
 }
 
+const ELEVATED_PRIVILEGES_SUFFIX: &str = " (elevated privileges)";
+const COMPACT_ELEVATED_SUFFIX: &str = " (!)";
+
+fn root_header(
+    buf: &mut Buffer,
+    area: Rect,
+    prefix: &str,
+    root_label: &str,
+    elevated: bool,
+    style: Style,
+) {
+    if area.is_empty() {
+        return;
+    }
+    if elevated {
+        let available = usize::from(area.width);
+        let base_width = prefix.len() + Line::from(root_label).width();
+        for suffix in [ELEVATED_PRIVILEGES_SUFFIX, COMPACT_ELEVATED_SUFFIX] {
+            if base_width + suffix.len() <= available {
+                Line::from(vec![
+                    Span::raw(prefix),
+                    Span::raw(root_label),
+                    Span::raw(suffix),
+                ])
+                .style(style)
+                .render(area, buf);
+                return;
+            }
+        }
+    }
+    path_header(buf, area, prefix, root_label, style);
+}
+
 pub(super) fn path_header(buf: &mut Buffer, area: Rect, prefix: &str, path: &str, style: Style) {
     if area.is_empty() {
         return;
@@ -2618,6 +2662,42 @@ mod tests {
         assert_eq!(
             display_path(Path::new("/root/sub\\name\u{1b}"), Glyphs::Utf8),
             r"/root/sub\\name\x1b"
+        );
+    }
+
+    #[test]
+    fn root_header_uses_display_width_for_elevated_suffix() {
+        let render = |width: u16, label: &str, elevated: bool| {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(area);
+            root_header(&mut buf, area, "Root ", label, elevated, Style::default());
+            let mut rendered = String::new();
+            let mut x = 0;
+            while x < width {
+                let symbol = buf[(x, 0)].symbol();
+                rendered.push_str(symbol);
+                x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+            rendered
+        };
+        // "日本語フォルダ" is 7 chars / 14 display columns (+ 5 for "Root " = 19 cols).
+        // 41 cols fits full suffix (19 + 22 = 41); 40 cols switches to compact " (!)".
+        assert_eq!(
+            render(41, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ (elevated privileges)"
+        );
+        assert_eq!(
+            render(40, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ (!)"
+        );
+        // 22 cols cannot fit " (!)" (19 + 4 = 23), so it keeps the full label without suffix.
+        assert_eq!(
+            render(22, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ"
+        );
+        assert_eq!(
+            render(41, "日本語フォルダ", false).trim_end(),
+            "Root 日本語フォルダ"
         );
     }
 }
