@@ -47,19 +47,35 @@ fn locale_is_utf8(locale: &str) -> bool {
     normalized.contains("utf8")
 }
 
-/// Read an explicit icon style override from `ZDIRSTAT_ICONS` (`nerd` | `emoji` | `ascii`).
-pub fn configured_icon_style_env() -> Option<crate::file_type::IconStyle> {
+/// Explicit icon override parsed from `ZDIRSTAT_ICONS` (`nerd` | `emoji` | `ascii` | `never`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconEnvOverride {
+    Style(crate::file_type::IconStyle),
+    Never,
+}
+
+/// Read an explicit icon override from `ZDIRSTAT_ICONS` (`nerd` | `emoji` | `ascii` | `never`).
+pub fn icon_env_override() -> Option<IconEnvOverride> {
     std::env::var("ZDIRSTAT_ICONS")
         .ok()
         .as_deref()
-        .and_then(parse_icon_style_env)
+        .and_then(parse_icon_env_override)
+}
+
+/// Read an explicit icon style override from `ZDIRSTAT_ICONS` (`nerd` | `emoji` | `ascii`).
+pub fn configured_icon_style_env() -> Option<crate::file_type::IconStyle> {
+    match icon_env_override() {
+        Some(IconEnvOverride::Style(style)) => Some(style),
+        Some(IconEnvOverride::Never) | None => None,
+    }
 }
 
 /// Whether the active terminal should default to Nerd Font v3 icons when rendering UTF-8.
 ///
-/// Honors `ZDIRSTAT_ICONS` first. When `is_tty` is `true`, enables Nerd Font icons if
-/// `EZA_ICONS_AUTO` or `NERD_FONT` is set to a truthy value, or if the terminal is known to
-/// bundle Nerd Font Symbols natively (`WezTerm` or `ghostty`).
+/// Honors `ZDIRSTAT_ICONS` first. When `is_tty` is `true`, honors explicit `EZA_ICONS_AUTO`
+/// and `NERD_FONT` flags (truthy opts in; `0`/`false`/`no`/`off`/`never` opts out even on
+/// bundled terminals), and otherwise enables Nerd Font icons on terminals known to bundle
+/// Nerd Font Symbols natively (`WezTerm` or `ghostty`).
 pub fn prefers_nerd_font(is_tty: bool) -> bool {
     let zdirstat_icons = std::env::var("ZDIRSTAT_ICONS").ok();
     let eza_icons_auto = std::env::var("EZA_ICONS_AUTO").ok();
@@ -76,29 +92,42 @@ pub fn prefers_nerd_font(is_tty: bool) -> bool {
     )
 }
 
-fn parse_icon_style_env(value: &str) -> Option<crate::file_type::IconStyle> {
+fn parse_icon_env_override(value: &str) -> Option<IconEnvOverride> {
     use crate::file_type::IconStyle;
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("nerd") {
-        Some(IconStyle::Nerd)
+        Some(IconEnvOverride::Style(IconStyle::Nerd))
     } else if trimmed.eq_ignore_ascii_case("emoji") {
-        Some(IconStyle::Emoji)
+        Some(IconEnvOverride::Style(IconStyle::Emoji))
     } else if trimmed.eq_ignore_ascii_case("ascii") {
-        Some(IconStyle::Ascii)
+        Some(IconEnvOverride::Style(IconStyle::Ascii))
+    } else if trimmed.eq_ignore_ascii_case("never") {
+        Some(IconEnvOverride::Never)
     } else {
         None
     }
 }
 
-fn env_flag_enabled(value: Option<&str>) -> bool {
-    let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    !trimmed.eq_ignore_ascii_case("0")
-        && !trimmed.eq_ignore_ascii_case("false")
-        && !trimmed.eq_ignore_ascii_case("no")
-        && !trimmed.eq_ignore_ascii_case("off")
-        && !trimmed.eq_ignore_ascii_case("never")
+#[cfg(test)]
+fn parse_icon_style_env(value: &str) -> Option<crate::file_type::IconStyle> {
+    match parse_icon_env_override(value) {
+        Some(IconEnvOverride::Style(style)) => Some(style),
+        Some(IconEnvOverride::Never) | None => None,
+    }
+}
+
+fn parse_env_flag(value: Option<&str>) -> Option<bool> {
+    let trimmed = value.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("never")
+    {
+        Some(false)
+    } else {
+        Some(true)
+    }
 }
 
 fn prefers_nerd_font_from(
@@ -109,19 +138,19 @@ fn prefers_nerd_font_from(
     term_program: Option<&str>,
     term: Option<&str>,
 ) -> bool {
-    if let Some(raw) = zdirstat_icons.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(style) = parse_icon_style_env(raw) {
-            return style == crate::file_type::IconStyle::Nerd;
-        }
-        if raw.eq_ignore_ascii_case("never") {
-            return false;
-        }
+    if let Some(override_env) = zdirstat_icons.and_then(parse_icon_env_override) {
+        return override_env == IconEnvOverride::Style(crate::file_type::IconStyle::Nerd);
     }
     if !is_tty {
         return false;
     }
-    if env_flag_enabled(eza_icons_auto) || env_flag_enabled(nerd_font) {
+    let eza_flag = parse_env_flag(eza_icons_auto);
+    let nerd_flag = parse_env_flag(nerd_font);
+    if eza_flag == Some(true) || nerd_flag == Some(true) {
         return true;
+    }
+    if eza_flag == Some(false) || nerd_flag == Some(false) {
+        return false;
     }
     if let Some(program) = term_program.map(str::trim)
         && (program.eq_ignore_ascii_case("wezterm") || program.eq_ignore_ascii_case("ghostty"))
@@ -141,7 +170,8 @@ mod tests {
     use crate::file_type::IconStyle;
 
     use super::{
-        locale_is_utf8, parse_icon_style_env, prefers_nerd_font_from, windows_unicode_terminal,
+        IconEnvOverride, locale_is_utf8, parse_env_flag, parse_icon_env_override,
+        parse_icon_style_env, prefers_nerd_font_from, windows_unicode_terminal,
     };
 
     #[test]
@@ -168,8 +198,42 @@ mod tests {
         assert_eq!(parse_icon_style_env(" NERD "), Some(IconStyle::Nerd));
         assert_eq!(parse_icon_style_env("Emoji"), Some(IconStyle::Emoji));
         assert_eq!(parse_icon_style_env("ASCII"), Some(IconStyle::Ascii));
+        assert_eq!(parse_icon_style_env("never"), None);
         assert_eq!(parse_icon_style_env("auto"), None);
         assert_eq!(parse_icon_style_env(""), None);
+
+        assert_eq!(
+            parse_icon_env_override("nerd"),
+            Some(IconEnvOverride::Style(IconStyle::Nerd))
+        );
+        assert_eq!(
+            parse_icon_env_override(" Emoji "),
+            Some(IconEnvOverride::Style(IconStyle::Emoji))
+        );
+        assert_eq!(
+            parse_icon_env_override("ASCII"),
+            Some(IconEnvOverride::Style(IconStyle::Ascii))
+        );
+        assert_eq!(
+            parse_icon_env_override("never"),
+            Some(IconEnvOverride::Never)
+        );
+        assert_eq!(
+            parse_icon_env_override(" NEVER "),
+            Some(IconEnvOverride::Never)
+        );
+        assert_eq!(parse_icon_env_override("auto"), None);
+        assert_eq!(parse_icon_env_override(""), None);
+
+        assert_eq!(parse_env_flag(None), None);
+        assert_eq!(parse_env_flag(Some("")), None);
+        assert_eq!(parse_env_flag(Some("   ")), None);
+        for falsy in ["0", "false", "FALSE", "no", "Off", "never", " 0 "] {
+            assert_eq!(parse_env_flag(Some(falsy)), Some(false), "{falsy:?}");
+        }
+        for truthy in ["1", "true", "yes", "always", "on"] {
+            assert_eq!(parse_env_flag(Some(truthy)), Some(true), "{truthy:?}");
+        }
     }
 
     #[test]
@@ -265,6 +329,74 @@ mod tests {
             None,
             Some("off"),
             None,
+            None
+        ));
+
+        // Explicit falsy NERD_FONT / EZA_ICONS_AUTO opt out even on bundled WezTerm/Ghostty.
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            None,
+            Some("0"),
+            Some("WezTerm"),
+            Some("wezterm")
+        ));
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            None,
+            Some("false"),
+            Some("ghostty"),
+            Some("xterm-ghostty")
+        ));
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            Some("false"),
+            None,
+            Some("WezTerm"),
+            None
+        ));
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            Some("0"),
+            None,
+            None,
+            Some("xterm-ghostty")
+        ));
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            Some("no"),
+            None,
+            Some("ghostty"),
+            None
+        ));
+        assert!(!prefers_nerd_font_from(
+            true,
+            None,
+            None,
+            Some("never"),
+            Some("WezTerm"),
+            None
+        ));
+
+        // An explicit truthy flag still wins over a falsy sibling flag, and empty strings are ignored.
+        assert!(prefers_nerd_font_from(
+            true,
+            None,
+            Some("1"),
+            Some("0"),
+            None,
+            None
+        ));
+        assert!(prefers_nerd_font_from(
+            true,
+            None,
+            Some(""),
+            Some("  "),
+            Some("WezTerm"),
             None
         ));
 

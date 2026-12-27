@@ -24,6 +24,7 @@ use zdirstat::{
         TreeOptions, TreeSort, build_snapshot_tree, build_tree, render_tree_styled_with_icons,
     },
     tui::{self, FrameError},
+    util::terminal::IconEnvOverride,
 };
 
 use crate::{ScanMode, api_cli, local_input};
@@ -73,7 +74,7 @@ pub(crate) fn merge_root_options<'a>(
     if root.value_source("path") == Some(ValueSource::CommandLine) {
         let path = root
             .get_one::<PathBuf>("path")
-            .map(|p| p.display().to_string())
+            .map(|p| zdirstat::map::escape_label(p.as_os_str(), Glyphs::Utf8))
             .unwrap_or_default();
         return Err(command().bin_name("zdirstat tree").styles(styles).error(
             clap_builder::error::ErrorKind::ArgumentConflict,
@@ -660,7 +661,7 @@ fn resolve_icon_mode(raw: Option<&str>, glyphs: Glyphs, is_tty: bool) -> IconMod
     resolve_icon_mode_with(
         parse_icon_mode(raw),
         glyphs,
-        zdirstat::util::terminal::configured_icon_style_env(),
+        zdirstat::util::terminal::icon_env_override(),
         zdirstat::util::terminal::prefers_nerd_font(is_tty),
     )
 }
@@ -668,7 +669,7 @@ fn resolve_icon_mode(raw: Option<&str>, glyphs: Glyphs, is_tty: bool) -> IconMod
 fn resolve_icon_mode_with(
     requested: IconMode,
     glyphs: Glyphs,
-    configured_env: Option<IconStyle>,
+    configured_env: Option<IconEnvOverride>,
     prefers_nerd: bool,
 ) -> IconMode {
     match (requested, glyphs) {
@@ -676,16 +677,45 @@ fn resolve_icon_mode_with(
         (IconMode::Nerd, _) => IconMode::Nerd,
         (IconMode::Emoji, _) => IconMode::Emoji,
         (IconMode::Ascii, _) => IconMode::Ascii,
-        (IconMode::Auto | IconMode::Always, Glyphs::Utf8) => match configured_env {
-            Some(IconStyle::Nerd) => IconMode::Nerd,
-            Some(IconStyle::Emoji) => IconMode::Emoji,
-            Some(IconStyle::Ascii) => IconMode::Ascii,
+        (IconMode::Auto, Glyphs::Utf8) => match configured_env {
+            Some(IconEnvOverride::Never) => IconMode::Never,
+            Some(IconEnvOverride::Style(IconStyle::Nerd)) => IconMode::Nerd,
+            Some(IconEnvOverride::Style(IconStyle::Emoji)) => IconMode::Emoji,
+            Some(IconEnvOverride::Style(IconStyle::Ascii)) => IconMode::Ascii,
             None if prefers_nerd => IconMode::Nerd,
             None => IconMode::Emoji,
         },
-        (IconMode::Auto, Glyphs::Ascii) => IconMode::Auto,
+        (IconMode::Always, Glyphs::Utf8) => match configured_env {
+            Some(IconEnvOverride::Style(IconStyle::Nerd)) => IconMode::Nerd,
+            Some(IconEnvOverride::Style(IconStyle::Emoji)) => IconMode::Emoji,
+            Some(IconEnvOverride::Style(IconStyle::Ascii)) => IconMode::Ascii,
+            Some(IconEnvOverride::Never) => IconMode::Emoji,
+            None if prefers_nerd => IconMode::Nerd,
+            None => IconMode::Emoji,
+        },
+        (IconMode::Auto, Glyphs::Ascii) => match configured_env {
+            Some(IconEnvOverride::Never) => IconMode::Never,
+            Some(IconEnvOverride::Style(IconStyle::Ascii)) => IconMode::Ascii,
+            Some(IconEnvOverride::Style(IconStyle::Nerd | IconStyle::Emoji)) | None => {
+                IconMode::Auto
+            }
+        },
         (IconMode::Always, Glyphs::Ascii) => IconMode::Always,
     }
+}
+
+fn has_supported_archive_suffix(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|name| name.as_encoded_bytes()) else {
+        return false;
+    };
+    [b".zip".as_slice(), b".tar", b".tar.gz", b".tgz"]
+        .iter()
+        .any(|ext| {
+            name.len()
+                .checked_sub(ext.len())
+                .and_then(|start| name.get(start..))
+                .is_some_and(|end| end.eq_ignore_ascii_case(ext))
+        })
 }
 
 fn open_local_snapshot(
@@ -705,7 +735,8 @@ fn open_local_snapshot(
                     .map_err(FrameError::from)
             }
             Err(zdirstat::archive::ArchiveError::Io(ref error))
-                if error.kind() == io::ErrorKind::PermissionDenied =>
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && !has_supported_archive_suffix(&canonical) =>
             {
                 zdirstat::scan::reconcile::single_file_snapshot(&canonical)
                     .map_err(FrameError::from)
@@ -1210,32 +1241,67 @@ mod tests {
 
         // Effective IconMode resolution across explicit flags, env overrides, and TTY Nerd Font detection.
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Never, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            resolve_icon_mode_with(
+                IconMode::Never,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                true
+            ),
             IconMode::Never
         );
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Nerd, Glyphs::Utf8, Some(IconStyle::Emoji), false),
+            resolve_icon_mode_with(
+                IconMode::Nerd,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Style(IconStyle::Emoji)),
+                false
+            ),
             IconMode::Nerd
         );
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Emoji, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            resolve_icon_mode_with(
+                IconMode::Emoji,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                true
+            ),
             IconMode::Emoji
         );
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Ascii, Glyphs::Utf8, Some(IconStyle::Nerd), true),
+            resolve_icon_mode_with(
+                IconMode::Ascii,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                true
+            ),
             IconMode::Ascii
         );
         for auto_or_always in [IconMode::Auto, IconMode::Always] {
             assert_eq!(
-                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Nerd), false),
+                resolve_icon_mode_with(
+                    auto_or_always,
+                    Glyphs::Utf8,
+                    Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                    false
+                ),
                 IconMode::Nerd
             );
             assert_eq!(
-                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Emoji), true),
+                resolve_icon_mode_with(
+                    auto_or_always,
+                    Glyphs::Utf8,
+                    Some(IconEnvOverride::Style(IconStyle::Emoji)),
+                    true
+                ),
                 IconMode::Emoji
             );
             assert_eq!(
-                resolve_icon_mode_with(auto_or_always, Glyphs::Utf8, Some(IconStyle::Ascii), true),
+                resolve_icon_mode_with(
+                    auto_or_always,
+                    Glyphs::Utf8,
+                    Some(IconEnvOverride::Style(IconStyle::Ascii)),
+                    true
+                ),
                 IconMode::Ascii
             );
             assert_eq!(
@@ -1247,12 +1313,70 @@ mod tests {
                 IconMode::Emoji
             );
         }
+        // ZDIRSTAT_ICONS=never disables icons under --icons auto (UTF-8 and ASCII),
+        // while explicit --icons always overrides ZDIRSTAT_ICONS=never.
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Auto, Glyphs::Ascii, Some(IconStyle::Nerd), true),
+            resolve_icon_mode_with(
+                IconMode::Auto,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Never),
+                true
+            ),
+            IconMode::Never
+        );
+        assert_eq!(
+            resolve_icon_mode_with(
+                IconMode::Auto,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Never),
+                false
+            ),
+            IconMode::Never
+        );
+        assert_eq!(
+            resolve_icon_mode_with(
+                IconMode::Auto,
+                Glyphs::Ascii,
+                Some(IconEnvOverride::Never),
+                false
+            ),
+            IconMode::Never
+        );
+        assert_eq!(
+            resolve_icon_mode_with(
+                IconMode::Always,
+                Glyphs::Utf8,
+                Some(IconEnvOverride::Never),
+                true
+            ),
+            IconMode::Emoji
+        );
+        // ZDIRSTAT_ICONS=ascii under --glyphs ascii resolves to IconMode::Ascii.
+        assert_eq!(
+            resolve_icon_mode_with(
+                IconMode::Auto,
+                Glyphs::Ascii,
+                Some(IconEnvOverride::Style(IconStyle::Ascii)),
+                false
+            ),
+            IconMode::Ascii
+        );
+        assert_eq!(
+            resolve_icon_mode_with(
+                IconMode::Auto,
+                Glyphs::Ascii,
+                Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                true
+            ),
             IconMode::Auto
         );
         assert_eq!(
-            resolve_icon_mode_with(IconMode::Always, Glyphs::Ascii, Some(IconStyle::Nerd), true),
+            resolve_icon_mode_with(
+                IconMode::Always,
+                Glyphs::Ascii,
+                Some(IconEnvOverride::Style(IconStyle::Nerd)),
+                true
+            ),
             IconMode::Always
         );
 
@@ -1367,7 +1491,8 @@ mod tests {
             "corrupt supported archive must remain an error"
         );
 
-        // Unreadable regular file (chmod 000 on Unix) falls back to single-file snapshot.
+        // Unreadable regular file (chmod 000 on Unix) falls back to single-file snapshot,
+        // while unreadable supported archives propagate PermissionDenied.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1380,7 +1505,7 @@ mod tests {
             }
             // SAFETY: geteuid has no arguments or side effects.
             if unsafe { libc::geteuid() } != 0 {
-                let unreadable = temp.path().join("secret.txt");
+                let unreadable = temp.path().join("plain.txt");
                 std::fs::write(&unreadable, b"top secret").unwrap();
                 std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
                     .unwrap();
@@ -1391,6 +1516,34 @@ mod tests {
                 assert_eq!(snap.root().kind, zdirstat::snapshot::EntryKind::File);
                 assert!(snap.archive().is_none());
                 assert_eq!(snap.entries().len(), 1);
+
+                for archive_name in [
+                    "locked.zip",
+                    "locked.ZIP",
+                    "locked.tar",
+                    "locked.tar.gz",
+                    "locked.tgz",
+                ] {
+                    let locked_archive = temp.path().join(archive_name);
+                    std::fs::write(&locked_archive, b"PK\x03\x04").unwrap();
+                    std::fs::set_permissions(
+                        &locked_archive,
+                        std::fs::Permissions::from_mode(0o000),
+                    )
+                    .unwrap();
+                    let _archive_guard = RestoreMode(locked_archive.clone());
+                    let err = open_local_snapshot(
+                        &matches,
+                        &locked_archive,
+                        Glyphs::Utf8,
+                        ByteMetric::Allocated,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        err.to_string().to_ascii_lowercase().contains("permission"),
+                        "expected permission error for unreadable {archive_name}, got: {err}"
+                    );
+                }
             }
         }
     }
@@ -1737,6 +1890,18 @@ mod tests {
             "expected root path rejection:\n{root_path_err}"
         );
         assert!(root_path_err.to_string().contains("Usage: zdirstat tree"));
+
+        // Terminal control characters in rejected root paths are escaped.
+        let control_path_err = parse_pair(&["zdirstat", "bad\x1b[31m\npath", "tree"]).unwrap_err();
+        let control_msg = control_path_err.to_string();
+        assert!(
+            !control_msg.contains('\x1b'),
+            "raw ESC must be escaped in merge_root_options error:\n{control_msg:?}"
+        );
+        assert!(
+            control_msg.contains(r"unexpected path 'bad\x1b[31m\npath'"),
+            "expected escaped root path in error:\n{control_msg}"
+        );
 
         let root_tui_err = parse_pair(&["zdirstat", "--tui", "tree"]).unwrap_err();
         assert!(

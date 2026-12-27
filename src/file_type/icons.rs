@@ -16,9 +16,9 @@ const PROBE_PREFIX_BYTES: usize = 8192;
 /// Cumulative byte read budget for bounded `FileFormat::from_reader` probing.
 ///
 /// Covers `file-format`'s initial signature scan (~36 KiB) plus deep container
-/// tail reads such as ZIP EOCD scanning (~64 KiB) and central-directory headers,
-/// while bounding huge-file scans (such as `from_pdf_reader`'s 32 MiB scan).
-const PROBE_READ_BUDGET_BYTES: usize = 128 * 1024;
+/// tail reads such as ZIP EOCD scanning (~64 KiB) and up to 1024 central-directory
+/// headers, while bounding huge-file scans (such as `from_pdf_reader`'s 32 MiB scan).
+const PROBE_READ_BUDGET_BYTES: usize = 256 * 1024;
 
 /// Maximum extension byte length lowercased on the stack without heap allocation.
 const STACK_EXT_LEN: usize = 32;
@@ -2182,7 +2182,10 @@ fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> &[u8] {
     }
 }
 
-fn probe_prefix_bytes(file: &mut std::fs::File) -> Option<FileFormat> {
+fn probe_prefix_bytes(
+    file: &mut std::fs::File,
+    preserve_zip_on_exhaustion: bool,
+) -> Option<FileFormat> {
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = [0u8; PROBE_PREFIX_BYTES];
     let mut read = 0;
@@ -2199,7 +2202,14 @@ fn probe_prefix_bytes(file: &mut std::fs::File) -> Option<FileFormat> {
     } else {
         &buf[..read]
     };
-    Some(FileFormat::from_bytes(prefix))
+    let fmt = FileFormat::from_bytes(prefix);
+    if preserve_zip_on_exhaustion
+        && fmt == FileFormat::ArbitraryBinaryData
+        && buf[..read].starts_with(b"PK\x03\x04")
+    {
+        return Some(FileFormat::Zip);
+    }
+    Some(fmt)
 }
 
 fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
@@ -2242,14 +2252,17 @@ fn probe_local_file(path: &Path) -> Option<ResolvedFileType> {
         }
     }
 
+    let file_len = metadata.len();
     let mut bounded = BoundedFileReader::new(&mut file, PROBE_READ_BUDGET_BYTES);
     let reader_result = FileFormat::from_reader(&mut bounded);
     let exhausted = bounded.exhausted;
 
     let fmt = match reader_result {
-        Ok(fmt) if fmt != FileFormat::ArbitraryBinaryData && !exhausted => fmt,
-        Ok(fmt) => probe_prefix_bytes(&mut file).unwrap_or(fmt),
-        Err(_) if exhausted => probe_prefix_bytes(&mut file)?,
+        Ok(fmt) if !exhausted && (fmt != FileFormat::ArbitraryBinaryData || file_len <= 65_536) => {
+            fmt
+        }
+        Ok(fmt) => probe_prefix_bytes(&mut file, exhausted).unwrap_or(fmt),
+        Err(_) if exhausted => probe_prefix_bytes(&mut file, true)?,
         Err(_) => return None,
     };
 
@@ -2865,5 +2878,112 @@ mod tests {
         let err = reader.read(&mut buf).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(reader.exhausted);
+    }
+
+    fn build_multi_entry_stored_zip(entry_count: usize, name_prefix: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for idx in 0..entry_count {
+            let name = format!("{name_prefix}{idx:04}.dat");
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).unwrap();
+            let local_offset = u32::try_from(out.len()).unwrap();
+
+            // Local file header (0-byte stored payload)
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+
+            // Central directory header
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(central.len()).unwrap();
+        out.extend_from_slice(&central);
+
+        // End of central directory record
+        let count_u16 = u16::try_from(entry_count).unwrap();
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count_u16.to_le_bytes());
+        out.extend_from_slice(&count_u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn large_multi_entry_extensionless_zip_resolves_as_archive() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // > 400-entry extensionless ZIP (exceeded the old 128 KiB budget).
+        let zip_500 = temp.path().join("archive_500_entries");
+        fs::write(&zip_500, build_multi_entry_stored_zip(500, "member_")).unwrap();
+        let probed_500 = resolve_entry(&zip_500, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+        assert!(probed_500.probed);
+        assert_eq!(probed_500.icon, EntryIcon::Archive);
+        assert_eq!(probed_500.extension, Some("zip"));
+
+        // Huge-entry-name ZIP whose central directory exceeds the 256 KiB budget still
+        // preserves FileFormat::Zip via the PK\x03\x04 exhaustion fallback.
+        let long_prefix = "deep/".repeat(40);
+        let zip_budget_overflow = temp.path().join("archive_budget_overflow");
+        fs::write(
+            &zip_budget_overflow,
+            build_multi_entry_stored_zip(1000, &long_prefix),
+        )
+        .unwrap();
+        let probed_overflow = resolve_entry(
+            &zip_budget_overflow,
+            EntryKind::File,
+            ProbePolicy::ProbeUnknownLocal,
+        );
+        assert!(probed_overflow.probed);
+        assert_eq!(probed_overflow.icon, EntryIcon::Archive);
+        assert_eq!(probed_overflow.extension, Some("zip"));
+    }
+
+    #[test]
+    fn binary_file_with_ascii_8k_header_stays_file_not_plain_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ascii_header_binary");
+        let mut bytes = vec![b'A'; 8 * 1024];
+        bytes.extend_from_slice(&[0x00, 0xff].repeat(4 * 1024));
+        assert_eq!(bytes.len(), 16 * 1024);
+        fs::write(&path, &bytes).unwrap();
+
+        let probed = resolve_entry(&path, EntryKind::File, ProbePolicy::ProbeUnknownLocal);
+        assert!(probed.probed);
+        assert_eq!(probed.icon, EntryIcon::File);
+        assert_eq!(probed.name, Some("Arbitrary Binary Data"));
     }
 }

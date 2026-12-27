@@ -9,7 +9,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    file_type::{EntryIcon, IconColor, ProbePolicy, resolve_entry, resolve_nerd_icon},
+    file_type::{
+        EntryIcon, IconColor, ProbePolicy, ResolvedFileType, resolve_entry, resolve_nerd_icon,
+        resolve_nerd_icon_by_name,
+    },
     map::{Glyphs, StyleRole, escape_label},
     snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryKind},
     util::format::{
@@ -599,6 +602,20 @@ fn resolve_icon<I>(
 where
     I: Fn(IconColor) -> anstyle::Style,
 {
+    resolve_icon_with(entry, expanded, options, icon_style, resolve_entry)
+}
+
+fn resolve_icon_with<I, P>(
+    entry: &Entry,
+    expanded: bool,
+    options: RenderOptions,
+    icon_style: &I,
+    resolve_file_type: P,
+) -> Option<(&'static str, anstyle::Style)>
+where
+    I: Fn(IconColor) -> anstyle::Style,
+    P: FnOnce(&Path, EntryKind, ProbePolicy) -> ResolvedFileType,
+{
     let show_icon = match (options.glyphs, options.icons) {
         (Glyphs::Ascii, IconMode::Auto | IconMode::Never) => false,
         (Glyphs::Ascii, IconMode::Always | IconMode::Nerd | IconMode::Emoji | IconMode::Ascii) => {
@@ -614,12 +631,19 @@ where
         return None;
     }
 
+    if options.glyphs == Glyphs::Utf8
+        && options.icons == IconMode::Nerd
+        && let Some(nerd) = resolve_nerd_icon_by_name(&entry.path, entry.kind, expanded)
+    {
+        return Some((nerd.glyph, icon_style(nerd.color)));
+    }
+
     let policy = if options.probe_local {
         ProbePolicy::ProbeUnknownLocal
     } else {
         ProbePolicy::NameOnly
     };
-    let resolved = resolve_entry(&entry.path, entry.kind, policy);
+    let resolved = resolve_file_type(&entry.path, entry.kind, policy);
     let entry_icon = if entry.kind == EntryKind::Directory {
         EntryIcon::for_directory(expanded)
     } else {
@@ -2235,5 +2259,74 @@ mod tests {
             ascii_lines[4],
             "         0 B     -  ------------  `-- empty.bin"
         );
+    }
+
+    #[test]
+    fn nerd_icon_mode_skips_disk_probing_for_name_matched_files() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let options = RenderOptions {
+            glyphs: Glyphs::Utf8,
+            icons: IconMode::Nerd,
+            probe_local: true,
+            ..RenderOptions::default()
+        };
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let style_fn = |color| palette.icon_anstyle(color);
+
+        for (name, expected_glyph, expected_color) in [
+            ("id_rsa", "\u{f0306}", IconColor::Yellow),
+            ("authorized_keys", "\u{f08c0}", IconColor::Yellow),
+            (".bashrc", "\u{f1183}", IconColor::Green),
+            (".gitconfig", "\u{f02a2}", IconColor::Orange),
+            ("TODO", "\u{f0ae}", IconColor::Yellow),
+            ("SECURITY", "\u{f0483}", IconColor::Red),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+            let entry = make_entry(
+                10,
+                Some(1),
+                path.to_str().unwrap(),
+                EntryKind::File,
+                known(16, 16),
+                known(16, 16),
+            );
+            let called = Cell::new(0usize);
+            let result = resolve_icon_with(&entry, false, options, &style_fn, |p, k, pol| {
+                called.set(called.get() + 1);
+                resolve_entry(p, k, pol)
+            });
+            assert_eq!(
+                called.get(),
+                0,
+                "{name} should match by Nerd filename without calling resolve_entry / probing disk"
+            );
+            assert_eq!(result, Some((expected_glyph, style_fn(expected_color))));
+        }
+
+        // Unknown extensionless files still fall through to ProbeUnknownLocal and resolve via magic bytes.
+        let mystery_path = temp.path().join("mystery_png");
+        std::fs::write(&mystery_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let mystery = make_entry(
+            11,
+            Some(1),
+            mystery_path.to_str().unwrap(),
+            EntryKind::File,
+            known(16, 16),
+            known(16, 16),
+        );
+        let called = Cell::new(0usize);
+        let result = resolve_icon_with(&mystery, false, options, &style_fn, |p, k, pol| {
+            assert_eq!(pol, ProbePolicy::ProbeUnknownLocal);
+            called.set(called.get() + 1);
+            resolve_entry(p, k, pol)
+        });
+        assert_eq!(called.get(), 1);
+        assert_eq!(result, Some(("\u{f1c5}", style_fn(IconColor::Magenta))));
     }
 }

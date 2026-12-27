@@ -19,6 +19,7 @@ pub use groups::{
 pub use icons::{EntryIcon, ProbePolicy, ResolvedFileType, resolve_entry};
 pub use nerd_icons::{
     IconColor, IconStyle, ResolvedNerdIcon, nerd_for_extension, resolve_nerd_icon,
+    resolve_nerd_icon_by_name,
 };
 
 /// Native, lossless identity of a filename extension cohort.

@@ -70,6 +70,61 @@ impl ResolvedNerdIcon {
     }
 }
 
+/// Resolve an `eza`-style Nerd Font v3 icon and semantic color purely from entry
+/// kind and path name, without inspecting file contents or falling back to a
+/// [`ResolvedFileType`] category.
+///
+/// Returns `Some` for all non-file entries (`Directory`, `Symlink`, `Other`) and
+/// for regular files matched by exact/prefix filename, compound suffix, or single
+/// extension. Returns `None` for regular files whose name has no Nerd Font rule,
+/// allowing callers to skip local disk probing whenever a name rule already applies.
+pub fn resolve_nerd_icon_by_name(
+    path: &Path,
+    kind: EntryKind,
+    expanded: bool,
+) -> Option<ResolvedNerdIcon> {
+    match kind {
+        EntryKind::Directory => {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = LowerAscii::from_str(name);
+                if let Some(icon) = nerd_directory_icon(lower.as_str()) {
+                    return Some(icon);
+                }
+            }
+            let glyph = if expanded { "\u{f115}" } else { "\u{e5ff}" };
+            return Some(ResolvedNerdIcon::new(glyph, IconColor::Blue));
+        }
+        EntryKind::Symlink => return Some(ResolvedNerdIcon::new("\u{f0c1}", IconColor::Cyan)),
+        EntryKind::Other => return Some(ResolvedNerdIcon::new("\u{f1e6}", IconColor::Yellow)),
+        EntryKind::File => {}
+    }
+
+    if let Some(name_bytes) = path.file_name().map(|n| n.as_encoded_bytes()) {
+        if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+            let lower = LowerAscii::from_str(name_str);
+            if let Some(icon) = nerd_filename_icon(lower.as_str()) {
+                return Some(icon);
+            }
+        }
+
+        if let Some(icon) = nerd_compound_suffix_icon(name_bytes) {
+            return Some(icon);
+        }
+
+        if let Some(ext_bytes) = single_extension_bytes(name_bytes)
+            && !ext_bytes.iter().all(u8::is_ascii_digit)
+            && let Ok(ext_str) = std::str::from_utf8(ext_bytes)
+        {
+            let lower = LowerAscii::from_str(ext_str);
+            if let Some(icon) = nerd_extension_icon(lower.as_str()) {
+                return Some(icon);
+            }
+        }
+    }
+
+    None
+}
+
 /// Resolve an `eza`-style Nerd Font v3 icon and semantic color for a filesystem entry.
 ///
 /// Resolution order:
@@ -85,43 +140,8 @@ pub fn resolve_nerd_icon(
     expanded: bool,
     resolved: &ResolvedFileType,
 ) -> ResolvedNerdIcon {
-    match kind {
-        EntryKind::Directory => {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let lower = LowerAscii::from_str(name);
-                if let Some(icon) = nerd_directory_icon(lower.as_str()) {
-                    return icon;
-                }
-            }
-            let glyph = if expanded { "\u{f115}" } else { "\u{e5ff}" };
-            return ResolvedNerdIcon::new(glyph, IconColor::Blue);
-        }
-        EntryKind::Symlink => return ResolvedNerdIcon::new("\u{f0c1}", IconColor::Cyan),
-        EntryKind::Other => return ResolvedNerdIcon::new("\u{f1e6}", IconColor::Yellow),
-        EntryKind::File => {}
-    }
-
-    if let Some(name_bytes) = path.file_name().map(|n| n.as_encoded_bytes()) {
-        if let Ok(name_str) = std::str::from_utf8(name_bytes) {
-            let lower = LowerAscii::from_str(name_str);
-            if let Some(icon) = nerd_filename_icon(lower.as_str()) {
-                return icon;
-            }
-        }
-
-        if let Some(icon) = nerd_compound_suffix_icon(name_bytes) {
-            return icon;
-        }
-
-        if let Some(ext_bytes) = single_extension_bytes(name_bytes)
-            && !ext_bytes.iter().all(u8::is_ascii_digit)
-            && let Ok(ext_str) = std::str::from_utf8(ext_bytes)
-        {
-            let lower = LowerAscii::from_str(ext_str);
-            if let Some(icon) = nerd_extension_icon(lower.as_str()) {
-                return icon;
-            }
-        }
+    if let Some(icon) = resolve_nerd_icon_by_name(path, kind, expanded) {
+        return icon;
     }
 
     if resolved.probed
@@ -609,6 +629,47 @@ mod tests {
                 &resolved
             ),
             ResolvedNerdIcon::new("\u{e68b}", IconColor::Orange)
+        );
+    }
+
+    #[test]
+    fn resolve_nerd_icon_by_name_matches_known_files_and_returns_none_for_unknown() {
+        for (name, expected) in [
+            (
+                "id_rsa",
+                ResolvedNerdIcon::new("\u{f0306}", IconColor::Yellow),
+            ),
+            (
+                "authorized_keys",
+                ResolvedNerdIcon::new("\u{f08c0}", IconColor::Yellow),
+            ),
+            (
+                ".bashrc",
+                ResolvedNerdIcon::new("\u{f1183}", IconColor::Green),
+            ),
+            (
+                ".gitconfig",
+                ResolvedNerdIcon::new("\u{f02a2}", IconColor::Orange),
+            ),
+            ("TODO", ResolvedNerdIcon::new("\u{f0ae}", IconColor::Yellow)),
+            (
+                "SECURITY",
+                ResolvedNerdIcon::new("\u{f0483}", IconColor::Red),
+            ),
+        ] {
+            assert_eq!(
+                resolve_nerd_icon_by_name(Path::new(name), EntryKind::File, false),
+                Some(expected),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            resolve_nerd_icon_by_name(Path::new("mystery_blob"), EntryKind::File, false),
+            None
+        );
+        assert_eq!(
+            resolve_nerd_icon_by_name(Path::new("src"), EntryKind::Directory, false),
+            Some(ResolvedNerdIcon::new("\u{f08de}", IconColor::Cyan))
         );
     }
 }
