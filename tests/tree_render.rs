@@ -10,6 +10,7 @@ use std::{
 
 use unicode_width::UnicodeWidthStr;
 use zdirstat::{
+    file_type::IconColor,
     index::Index,
     map::Glyphs,
     palette::{ColorDepth, TerminalPalette, Theme},
@@ -153,6 +154,7 @@ fn deterministic_fixture_renders_partial_unknown_and_hardlink_in_utf8_and_ascii(
         TreeOptions {
             max_depth: 3,
             limit: 20,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Allocated,
         },
@@ -178,8 +180,11 @@ fn deterministic_fixture_renders_partial_unknown_and_hardlink_in_utf8_and_ascii(
         "seed · allocated · sort: size · depth 3 · partial coverage"
     );
     // Root total is 80 B partial (docs 48 + archive 24 + tiny 8; alias is NOT double-counted).
-    assert_eq!(lines[1], "80 B partial  100%  ████████████  📂 seed/");
-    assert_eq!(lines[2], "        48 B   60%  ███████▎░░░░  ├── 📂 docs/");
+    assert_eq!(lines[1], "80 B partial  100%  ████████████  📂 seed/ (5)");
+    assert_eq!(
+        lines[2],
+        "        48 B   60%  ███████▎░░░░  ├── 📂 docs/ (2)"
+    );
     assert_eq!(
         lines[3],
         "        40 B   50%  ██████░░░░░░  │   ├── 📄 old.dat"
@@ -221,8 +226,8 @@ fn deterministic_fixture_renders_partial_unknown_and_hardlink_in_utf8_and_ascii(
         alines[0],
         "seed | allocated | sort: size | depth 3 | partial coverage"
     );
-    assert_eq!(alines[1], "80 B partial  100%  ############  seed/");
-    assert_eq!(alines[2], "        48 B   60%  #######-----  |-- docs/");
+    assert_eq!(alines[1], "80 B partial  100%  ############  seed/ (5)");
+    assert_eq!(alines[2], "        48 B   60%  #######-----  |-- docs/ (2)");
     assert_eq!(
         alines[3],
         "        40 B   50%  ######------  |   |-- old.dat"
@@ -245,6 +250,7 @@ fn deterministic_fixture_renders_partial_unknown_and_hardlink_in_utf8_and_ascii(
         TreeOptions {
             max_depth: 3,
             limit: 20,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Apparent,
         },
@@ -341,6 +347,7 @@ fn utf8_vs_ascii_icons_connectors_bars_truncation_and_local_magic_probe() {
         TreeOptions {
             max_depth: 3,
             limit: 14,
+            summarize: true,
             sort: TreeSort::Size,
             metric: ByteMetric::Apparent,
         },
@@ -407,6 +414,7 @@ fn utf8_vs_ascii_icons_connectors_bars_truncation_and_local_magic_probe() {
         TreeOptions {
             max_depth: 1,
             limit: 20,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Apparent,
         },
@@ -543,8 +551,8 @@ fn utf8_vs_ascii_icons_connectors_bars_truncation_and_local_magic_probe() {
 
         match icons {
             IconMode::Always | IconMode::Nerd | IconMode::Emoji | IconMode::Ascii => {
-                assert!(find_line(&ascii, "project/").ends_with("[D] project/"));
-                assert!(find_line(&ascii, "src/").ends_with("[D] src/"));
+                assert!(find_line(&ascii, "project/").ends_with("[D] project/ (8)"));
+                assert!(find_line(&ascii, "src/").ends_with("[D] src/ (2)"));
                 assert!(find_line(&ascii, "main.rs").ends_with("[C] main.rs"));
                 assert!(find_line(&ascii, "logo.png").ends_with("[I] logo.png"));
                 assert!(find_line(&ascii, "README.md").ends_with("[T] README.md"));
@@ -640,12 +648,13 @@ fn responsive_widths_bar_toggle_palettes_and_tty_clipping() {
     )
     .unwrap();
 
-    // limit=2 omits `tiny.txt` so we also check `… 1 more` alignment across widths.
+    // limit=2 with summarize=true omits `tiny.txt` so we also check `… 1 more` alignment across widths.
     let tree = build_snapshot_tree(
         &snapshot,
         TreeOptions {
             max_depth: 1,
             limit: 2,
+            summarize: true,
             sort: TreeSort::Size,
             metric: ByteMetric::Allocated,
         },
@@ -670,7 +679,7 @@ fn responsive_widths_bar_toggle_palettes_and_tty_clipping() {
         !w40_root.contains('█'),
         "width 40 must hide BAR: {w40_root:?}"
     );
-    assert!(w40_root.ends_with("  📂 demo/"), "got: {w40_root:?}");
+    assert!(w40_root.ends_with("  📂 demo/ (3)"), "got: {w40_root:?}");
 
     // Width 55: PCT shown, no BAR
     let w55 = render_tree(
@@ -1005,6 +1014,7 @@ fn hostile_control_chars_and_wide_unicode_names_are_escaped_and_aligned() {
         TreeOptions {
             max_depth: 1,
             limit: 20,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Allocated,
         },
@@ -1188,39 +1198,42 @@ fn walk_and_local_sqlite_index_render_byte_for_byte_identical_output() {
         .expect("indexed root entry must exist")
         .entry;
 
-    for sort in [TreeSort::Size, TreeSort::Name] {
+    for sort in [TreeSort::Size, TreeSort::SizeAscending, TreeSort::Name] {
         for metric in [ByteMetric::Allocated, ByteMetric::Apparent] {
-            for (max_depth, limit) in [(3, 20), (2, 8), (1, 4)] {
-                let tree_opts = TreeOptions {
-                    max_depth,
-                    limit,
-                    sort,
-                    metric,
-                };
-                let mut walk_source = SnapshotTreeSource::new(&snapshot);
-                let mut index_source =
-                    IndexReadTreeSource::new(&read, root.clone(), indexed_root.clone());
-
-                let walk_tree = build_tree(&mut walk_source, tree_opts).unwrap();
-                let index_tree = build_tree(&mut index_source, tree_opts).unwrap();
-
-                for glyphs in [Glyphs::Utf8, Glyphs::Ascii] {
-                    let render_opts = RenderOptions {
-                        glyphs,
-                        icons: IconMode::Auto,
-                        bars: true,
-                        width: Some(90),
-                        is_tty: false,
-                        probe_local: false,
+            for summarize in [false, true] {
+                for (max_depth, limit) in [(3, 20), (2, 8), (1, 4)] {
+                    let tree_opts = TreeOptions {
+                        max_depth,
+                        limit,
+                        summarize,
+                        sort,
+                        metric,
                     };
-                    let walk_rendered = render_tree(&walk_tree, render_opts);
-                    let index_rendered = render_tree(&index_tree, render_opts);
+                    let mut walk_source = SnapshotTreeSource::new(&snapshot);
+                    let mut index_source =
+                        IndexReadTreeSource::new(&read, root.clone(), indexed_root.clone());
 
-                    assert_eq!(
-                        walk_rendered, index_rendered,
-                        "walk vs SQLite index rendered output mismatch for \
-                         sort={sort:?} metric={metric:?} depth={max_depth} limit={limit} glyphs={glyphs:?}"
-                    );
+                    let walk_tree = build_tree(&mut walk_source, tree_opts).unwrap();
+                    let index_tree = build_tree(&mut index_source, tree_opts).unwrap();
+
+                    for glyphs in [Glyphs::Utf8, Glyphs::Ascii] {
+                        let render_opts = RenderOptions {
+                            glyphs,
+                            icons: IconMode::Auto,
+                            bars: true,
+                            width: Some(90),
+                            is_tty: false,
+                            probe_local: false,
+                        };
+                        let walk_rendered = render_tree(&walk_tree, render_opts);
+                        let index_rendered = render_tree(&index_tree, render_opts);
+
+                        assert_eq!(
+                            walk_rendered, index_rendered,
+                            "walk vs SQLite index rendered output mismatch for \
+                         sort={sort:?} metric={metric:?} summarize={summarize} depth={max_depth} limit={limit} glyphs={glyphs:?}"
+                        );
+                    }
                 }
             }
         }
@@ -1279,6 +1292,7 @@ fn tty_header_truncation_and_symlink_indicator_symmetry() {
         TreeOptions {
             max_depth: 3,
             limit: 20,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Allocated,
         },
@@ -1415,6 +1429,7 @@ fn nerd_emoji_and_ascii_icon_modes_with_palette_colors_and_probing() {
         TreeOptions {
             max_depth: 3,
             limit: 30,
+            summarize: false,
             sort: TreeSort::Size,
             metric: ByteMetric::Apparent,
         },
@@ -1607,9 +1622,24 @@ fn nerd_emoji_and_ascii_icon_modes_with_palette_colors_and_probing() {
         |color| dark_tc.size_anstyle(color).bg_color(None),
     );
     assert_eq!(strip_ansi(&emoji_styled), emoji_plain);
-    assert_eq!(
-        emoji_styled, emoji_no_icon_color,
-        "emoji icons should stay plain rather than applying icon fg ANSI escapes"
+    assert!(
+        find_line(&emoji_styled, "main.rs").contains("\x1b[0m📜 main.rs"),
+        "emoji file icon should stay plain rather than applying icon fg ANSI escapes: {:?}",
+        find_line(&emoji_styled, "main.rs")
+    );
+    let purple_count = format!(
+        "{}(1){:#}",
+        dark_tc.icon_anstyle(IconColor::Purple),
+        dark_tc.icon_anstyle(IconColor::Purple)
+    );
+    assert!(
+        find_line(&emoji_styled, "src/").contains(&purple_count),
+        "directory child count should use colorscheme purple in emoji mode: {:?}",
+        find_line(&emoji_styled, "src/")
+    );
+    assert!(
+        !find_line(&emoji_no_icon_color, "src/").contains(&purple_count),
+        "render_tree_styled without icon_style should keep child counts unstyled"
     );
     assert!(find_line(&emoji_plain, "main.rs").contains("📜 main.rs"));
     assert!(find_line(&emoji_plain, "mystery_image").contains("📷 mystery_image"));

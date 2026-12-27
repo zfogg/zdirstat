@@ -1909,6 +1909,12 @@ fn progress_unicode(args: &ArgMatches) -> bool {
 }
 
 fn progress_unicode_for(args: &ArgMatches, is_tty: bool, supports_utf8: bool) -> bool {
+    if crate::flag_is_set(args, "ascii") {
+        return false;
+    }
+    if crate::flag_is_set(args, "utf8") {
+        return true;
+    }
     let explicit = args
         .try_get_one::<String>("glyphs")
         .ok()
@@ -1916,6 +1922,12 @@ fn progress_unicode_for(args: &ArgMatches, is_tty: bool, supports_utf8: bool) ->
         .map(String::as_str);
     let is_default = explicit.is_none()
         || args.value_source("glyphs") == Some(clap_builder::parser::ValueSource::DefaultValue);
+    if is_default
+        && let Ok(raw) = std::env::var("ZDIRSTAT_GLYPHS")
+        && let Some(pref) = zdirstat::config::GlyphPreference::parse(&raw)
+    {
+        return pref.resolve(is_tty, supports_utf8) == zdirstat::map::Glyphs::Utf8;
+    }
     crate::resolve_glyphs(explicit, is_default, is_tty, supports_utf8)
         == zdirstat::map::Glyphs::Utf8
 }
@@ -2641,27 +2653,37 @@ mod automatic_service_tests {
 
     #[test]
     fn progress_unicode_honors_auto_glyphs_on_non_utf8_ttys() {
-        let default_tree = crate::tree_cli::command()
+        let default_tree = crate::tree_cli::standalone_command()
             .try_get_matches_from(["tree"])
             .unwrap();
         assert!(!progress_unicode_for(&default_tree, true, false));
         assert!(progress_unicode_for(&default_tree, true, true));
         assert!(progress_unicode_for(&default_tree, false, false));
 
-        let auto_tree = crate::tree_cli::command()
+        let auto_tree = crate::tree_cli::standalone_command()
             .try_get_matches_from(["tree", "--glyphs", "auto"])
             .unwrap();
         assert!(!progress_unicode_for(&auto_tree, true, false));
         assert!(progress_unicode_for(&auto_tree, true, true));
 
-        let utf8_tree = crate::tree_cli::command()
+        let utf8_tree = crate::tree_cli::standalone_command()
             .try_get_matches_from(["tree", "--glyphs", "utf8"])
             .unwrap();
         assert!(progress_unicode_for(&utf8_tree, true, false));
 
-        let ascii_tree = crate::tree_cli::command()
+        let utf8_flag_tree = crate::tree_cli::standalone_command()
+            .try_get_matches_from(["tree", "--utf8"])
+            .unwrap();
+        assert!(progress_unicode_for(&utf8_flag_tree, true, false));
+
+        let ascii_tree = crate::tree_cli::standalone_command()
             .try_get_matches_from(["tree", "--glyphs", "ascii"])
             .unwrap();
         assert!(!progress_unicode_for(&ascii_tree, true, true));
+
+        let ascii_flag_tree = crate::tree_cli::standalone_command()
+            .try_get_matches_from(["tree", "--ascii"])
+            .unwrap();
+        assert!(!progress_unicode_for(&ascii_flag_tree, true, true));
     }
 }

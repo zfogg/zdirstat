@@ -16,6 +16,11 @@ use clap_builder::{
 };
 use zdirstat::{
     appearance::Appearance,
+    config::{
+        AppSettings, Config, GlyphPreference, IconPreference, OutputFormat, ScanMethodPreference,
+        Scope,
+    },
+    file_type::IconStyle,
     map::{
         AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StagedTreeLimits, StyleRole,
         TerminalFrame, TerminalMetrics, TerminalText, TerminalViewport, Treemap,
@@ -36,6 +41,7 @@ mod cli_preview;
 mod config_cli;
 mod daemon_cli;
 mod index_cli;
+mod json_output;
 mod local_input;
 mod process_log;
 mod query_cli;
@@ -56,18 +62,173 @@ pub(crate) fn ntfs_flag(default: bool) -> Arg {
     }
 }
 
-pub(crate) fn resolve_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
-    match options.get_one::<String>("scan-method").map(String::as_str) {
-        Some("mft") => true,
-        Some("walk") => false,
-        _ => zdirstat::scan::ntfs::is_ntfs_path(path),
+pub(crate) fn presentation_args(global: bool) -> [Arg; 7] {
+    [
+        Arg::new("glyphs")
+            .long("glyphs")
+            .global(global)
+            .value_parser(PossibleValuesParser::new(["auto", "utf8", "ascii"]))
+            .conflicts_with_all(["utf8", "ascii"])
+            .help("Terminal and text-file characters [default: auto]"),
+        Arg::new("utf8")
+            .long("utf8")
+            .global(global)
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["ascii", "glyphs"])
+            .help("Use UTF-8 characters, connectors, and symbols"),
+        Arg::new("ascii")
+            .long("ascii")
+            .global(global)
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["utf8", "glyphs"])
+            .help("Use pure ASCII characters, connectors, and symbols"),
+        Arg::new("text")
+            .long("text")
+            .global(global)
+            .action(ArgAction::SetTrue)
+            .conflicts_with("json")
+            .help("Output text to stdout"),
+        Arg::new("json")
+            .long("json")
+            .global(global)
+            .action(ArgAction::SetTrue)
+            .conflicts_with("text")
+            .help("Output JSON to stdout"),
+        Arg::new("colorscheme")
+            .long("colorscheme")
+            .global(global)
+            .value_parser(PossibleValuesParser::new(["dark", "light"]))
+            .help("Override automatic terminal colors (dark fallback)"),
+        Arg::new("color")
+            .long("color")
+            .global(global)
+            .value_parser(["auto", "always", "never"])
+            .default_value("auto")
+            .help("Color policy for terminal output and PNG")
+            .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
+    ]
+}
+
+pub(crate) fn cli_value_present(options: &ArgMatches, id: &str) -> bool {
+    options.value_source(id) == Some(clap_builder::parser::ValueSource::CommandLine)
+}
+
+pub(crate) fn flag_is_set(options: &ArgMatches, id: &str) -> bool {
+    options
+        .try_get_one::<bool>(id)
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
+}
+
+pub(crate) fn resolve_effective_glyphs(
+    options: &ArgMatches,
+    configured: GlyphPreference,
+    is_tty: bool,
+) -> Glyphs {
+    let supports_utf8 = zdirstat::util::terminal::supports_utf8();
+    if flag_is_set(options, "ascii") {
+        return Glyphs::Ascii;
+    }
+    if flag_is_set(options, "utf8") {
+        return Glyphs::Utf8;
+    }
+    if cli_value_present(options, "glyphs")
+        && let Some(raw) = options
+            .try_get_one::<String>("glyphs")
+            .ok()
+            .flatten()
+            .map(String::as_str)
+        && let Some(pref) = GlyphPreference::parse(raw)
+    {
+        return pref.resolve(is_tty, supports_utf8);
+    }
+    configured.resolve(is_tty, supports_utf8)
+}
+
+pub(crate) fn resolve_effective_output(
+    options: &ArgMatches,
+    configured: OutputFormat,
+) -> OutputFormat {
+    if flag_is_set(options, "json") {
+        OutputFormat::Json
+    } else if flag_is_set(options, "text") {
+        OutputFormat::Text
+    } else {
+        configured
     }
 }
 
-pub(crate) fn resolve_requested_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
+pub(crate) fn resolve_effective_appearance(
+    options: &ArgMatches,
+    settings: &AppSettings,
+) -> Appearance {
+    let color = if cli_value_present(options, "color") {
+        match options
+            .try_get_one::<String>("color")
+            .ok()
+            .flatten()
+            .map(String::as_str)
+        {
+            Some("always") => ColorChoice::Always,
+            Some("never") => ColorChoice::Never,
+            _ => ColorChoice::Auto,
+        }
+    } else {
+        settings.color
+    };
+    let theme = if cli_value_present(options, "colorscheme") {
+        match options
+            .try_get_one::<String>("colorscheme")
+            .ok()
+            .flatten()
+            .map(String::as_str)
+        {
+            Some("light") => Some(Theme::Light),
+            Some("dark") => Some(Theme::Dark),
+            _ => None,
+        }
+    } else {
+        settings.colorscheme
+    };
+    Appearance { theme, color }
+}
+
+pub(crate) fn resolve_scan_method_mft(options: &ArgMatches, path: &Path) -> bool {
+    resolve_scan_method_mft_with_default(options, path, ScanMethodPreference::Auto)
+}
+
+pub(crate) fn resolve_scan_method_mft_with_default(
+    options: &ArgMatches,
+    path: &Path,
+    configured: ScanMethodPreference,
+) -> bool {
+    let method = if cli_value_present(options, "scan-method") {
+        options
+            .try_get_one::<String>("scan-method")
+            .ok()
+            .flatten()
+            .and_then(|value| ScanMethodPreference::parse(value))
+            .unwrap_or(ScanMethodPreference::Auto)
+    } else {
+        configured
+    };
+    match method {
+        ScanMethodPreference::Mft => true,
+        ScanMethodPreference::Walk => false,
+        ScanMethodPreference::Auto => zdirstat::scan::ntfs::is_ntfs_path(path),
+    }
+}
+
+pub(crate) fn resolve_requested_scan_method_mft_with_default(
+    options: &ArgMatches,
+    path: &Path,
+    configured: ScanMethodPreference,
+) -> bool {
     match local_input::expand_home(path) {
-        Ok(expanded) => resolve_scan_method_mft(options, &expanded),
-        Err(_) => resolve_scan_method_mft(options, path),
+        Ok(expanded) => resolve_scan_method_mft_with_default(options, &expanded, configured),
+        Err(_) => resolve_scan_method_mft_with_default(options, path, configured),
     }
 }
 
@@ -119,6 +280,7 @@ fn command() -> Command {
             Arg::new("tui")
                 .long("tui")
                 .action(ArgAction::SetTrue)
+                .conflicts_with_all(["text", "json"])
                 .help("Open an interactive view in your terminal"),
             ntfs_flag(true),
             Arg::new("read-only")
@@ -176,46 +338,36 @@ fn command() -> Command {
                 .requires("tui")
                 .help("Use the interactive map without enabling mouse capture"),
             config_cli::vim_flag(false).requires("tui"),
-            config_cli::selector(false).requires("tui"),
-            config_cli::trust_repo(false).requires("tui"),
+            config_cli::selector(false),
+            config_cli::trust_repo(false),
             Arg::new("output-file")
                 .long("output-file")
                 .visible_alias("output")
                 .value_name("FILE")
                 .value_parser(PathBufValueParser::new())
-                .conflicts_with("tui")
+                .conflicts_with_all(["tui", "text", "json"])
                 .help("Write to a file instead of stdout"),
             Arg::new("format")
                 .long("format")
                 .value_parser(["text", "png"])
-                .conflicts_with("tui")
+                .conflicts_with_all(["tui", "text", "json"])
                 .help("Output format; must agree with .txt or .png if present"),
             Arg::new("width")
                 .long("width")
                 .value_name("PX")
                 .value_parser(clap_builder::value_parser!(u32))
-                .conflicts_with("tui")
+                .conflicts_with_all(["tui", "json"])
                 .help("PNG width in pixels [default: 1600]"),
             Arg::new("height")
                 .long("height")
                 .value_name("PX")
                 .value_parser(clap_builder::value_parser!(u32))
-                .conflicts_with("tui")
+                .conflicts_with_all(["tui", "json"])
                 .help("PNG height in pixels [default: 1000]"),
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
             choices("age", ["mtime", "birth"], "mtime", "Timestamp used for the tile texture"),
-            choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
-            Arg::new("colorscheme")
-                .long("colorscheme")
-                .value_parser(PossibleValuesParser::new(["dark", "light"]))
-                .help("Override automatic map colors (dark fallback)"),
-            Arg::new("color")
-                .long("color")
-                .value_parser(["auto", "always", "never"])
-                .default_value("auto")
-                .help("Color policy for terminal output and PNG")
-                .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
+        .args(presentation_args(true))
         .args(api_cli::indexed_args())
         .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
         .after_help("Examples:\n  zdirstat .\n  zdirstat tree ~/src\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
@@ -245,8 +397,6 @@ const ROOT_ONLY_FLAGS: &[&str] = &[
     "--trust-local-cleanup-index",
     "--trust-local-cleanup-root",
     "--disk-image",
-    "--config",
-    "--trust-repo-config",
     "--query",
     "--filter",
     "--limit",
@@ -393,9 +543,13 @@ fn normalize_positional_subcommand_collision(args: &mut Vec<OsString>) {
 }
 
 // Clap can display help or an error before returning matches. Read just the
-// presentation flags first so that those early exits use the requested style.
+// presentation flags first so that those early exits use the requested style,
+// falling back to env vars and config files when unset on the command line.
 fn appearance(args: &[OsString]) -> Appearance {
-    let mut appearance = Appearance::default();
+    let mut cli_color = None;
+    let mut cli_theme = None;
+    let mut cli_config: Option<Scope> = None;
+    let mut trust_repo = false;
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         let Some(arg) = arg.to_str() else { continue };
@@ -405,24 +559,40 @@ fn appearance(args: &[OsString]) -> Appearance {
         let (flag, attached) = arg
             .split_once('=')
             .map_or((arg, None), |(flag, value)| (flag, Some(value)));
-        if matches!(flag, "--color" | "--colorscheme") {
-            let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
-            match (flag, value) {
-                ("--colorscheme", Some("light")) => appearance.theme = Some(Theme::Light),
-                ("--colorscheme", Some("dark")) => appearance.theme = Some(Theme::Dark),
-                ("--color", Some("auto")) => appearance.color = ColorChoice::Auto,
-                ("--color", Some("always")) => appearance.color = ColorChoice::Always,
-                ("--color", Some("never")) => appearance.color = ColorChoice::Never,
-                _ => {}
+        match flag {
+            "--color" | "--colorscheme" => {
+                let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
+                match (flag, value) {
+                    ("--colorscheme", Some("light")) => cli_theme = Some(Theme::Light),
+                    ("--colorscheme", Some("dark")) => cli_theme = Some(Theme::Dark),
+                    ("--color", Some("auto")) => cli_color = Some(ColorChoice::Auto),
+                    ("--color", Some("always")) => cli_color = Some(ColorChoice::Always),
+                    ("--color", Some("never")) => cli_color = Some(ColorChoice::Never),
+                    _ => {}
+                }
             }
+            "--config" => {
+                let value = attached
+                    .map(OsString::from)
+                    .or_else(|| args.next().cloned());
+                if let Some(value) = value {
+                    cli_config = Some(Scope::parse(&value));
+                }
+            }
+            "--trust-repo-config" => {
+                trust_repo = true;
+            }
+            _ => {}
         }
     }
-    appearance
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Config::startup_appearance(&cwd, cli_config.as_ref(), trust_repo, cli_color, cli_theme)
 }
 
 #[derive(Clone, Copy)]
 enum Output<'a> {
     Stdout,
+    Json,
     Text(&'a Path),
     Png(&'a Path, PngOptions),
 }
@@ -431,14 +601,27 @@ impl<'a> Output<'a> {
     fn format(&self) -> &'static str {
         match self {
             Self::Stdout => "stdout",
+            Self::Json => "json",
             Self::Text(_) => "text",
             Self::Png(..) => "png",
         }
     }
 
-    fn resolve(args: &'a ArgMatches, metric: ByteMetric) -> Result<Self, String> {
+    fn resolve(
+        args: &'a ArgMatches,
+        metric: ByteMetric,
+        configured_output: OutputFormat,
+    ) -> Result<Self, String> {
+        let cli_json = flag_is_set(args, "json");
+        let cli_text = flag_is_set(args, "text");
         let path = args.get_one::<PathBuf>("output-file").map(PathBuf::as_path);
         let format = args.get_one::<String>("format").map(String::as_str);
+        if cli_json {
+            return Ok(Self::Json);
+        }
+        if cli_text {
+            return Ok(Self::Stdout);
+        }
         let extension = path.and_then(Path::extension);
         let inferred = extension.and_then(|extension| {
             if extension.eq_ignore_ascii_case("png") {
@@ -481,6 +664,7 @@ impl<'a> Output<'a> {
                 Err("--width and --height apply to PNG output".into())
             }
             (_, Some(path)) => Ok(Self::Text(path)),
+            (_, None) if configured_output == OutputFormat::Json => Ok(Self::Json),
             (_, None) => Ok(Self::Stdout),
         }
     }
@@ -573,6 +757,11 @@ fn render_inner(
     appearance: Appearance,
 ) -> Result<Option<u64>, FrameError> {
     let root = snapshot.root().id;
+    if matches!(output, Output::Json) {
+        let stdout = io::stdout();
+        json_output::write_snapshot_json(&mut stdout.lock(), snapshot, metric, age_source)?;
+        return Ok(None);
+    }
     if let Output::Png(path, options) = output {
         let layout = Treemap::with_minimum_footprint(48, 30)
             .with_age_source(age_source)
@@ -751,7 +940,7 @@ fn render_local_index_streamed(
         );
     }
     render_paged_map(
-        projection, output, metric, glyphs, appearance, metrics, clip,
+        projection, output, metric, age_source, glyphs, appearance, metrics, clip,
     )
 }
 
@@ -798,7 +987,7 @@ fn render_local_mft_streamed(
         &format!("scan of {root:?} has partial coverage"),
     );
     render_paged_map(
-        projection, output, metric, glyphs, appearance, metrics, clip,
+        projection, output, metric, age_source, glyphs, appearance, metrics, clip,
     )
 }
 
@@ -963,7 +1152,7 @@ fn render_remote_fresh_mft(
         &format!("scan of {root:?} has partial coverage"),
     );
     render_paged_map(
-        projection, output, metric, glyphs, appearance, metrics, clip,
+        projection, output, metric, age_source, glyphs, appearance, metrics, clip,
     )
 }
 
@@ -991,23 +1180,39 @@ fn render_remote_mft_streamed(
         &format!("scan of {root:?} has partial coverage"),
     );
     render_paged_map(
-        projection, output, metric, glyphs, appearance, metrics, clip,
+        projection, output, metric, age_source, glyphs, appearance, metrics, clip,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paged map rendering requires layout, output, metric, age, glyphs, and viewport"
+)]
 fn render_paged_map(
     projection: zdirstat::map::PagedTreeLayout,
     output: Output<'_>,
     metric: ByteMetric,
+    age_source: AgeSource,
     glyphs: Glyphs,
     appearance: Appearance,
     metrics: TerminalMetrics,
     clip: CellRect,
 ) -> Result<(), FrameError> {
     let started_render = Instant::now();
+    if matches!(output, Output::Json) {
+        let stdout = io::stdout();
+        let result =
+            json_output::write_paged_json(&mut stdout.lock(), &projection, metric, age_source);
+        let render_ms = started_render.elapsed().as_secs_f64() * 1000.0;
+        zdirstat::profile::update(|p| {
+            p.render_ms = render_ms;
+        });
+        return result;
+    }
     let frame = TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
     let text = TerminalText { glyphs };
     let result: Result<(), FrameError> = match output {
+        Output::Json => unreachable!("handled above"),
         Output::Text(path) => {
             let content = text.render(&projection, &projection.layout, &frame, clip, metric);
             write_text_file(path, &content)
@@ -1375,7 +1580,6 @@ fn dispatch(
     tls_password: Option<zeroize::Zeroizing<Vec<u8>>>,
 ) -> ExitCode {
     let stdout = io::stdout();
-    let output_palette = appearance.palette(&stdout);
     if let Some(("config", config)) = matches.subcommand() {
         return config_cli::finish(config, |message| {
             diagnostic(appearance, StyleRole::Error, message)
@@ -1394,6 +1598,14 @@ fn dispatch(
         return finish(daemon_cli::run(daemon), appearance);
     }
     if let Some(("cleanup", cleanup)) = matches.subcommand() {
+        let settings = match config_cli::startup(cleanup)
+            .and_then(|config| Ok(config.settings(config_cli::explicit_scope(cleanup).as_ref())?))
+        {
+            Ok(settings) => settings,
+            Err(error) => return finish(Err(error), appearance),
+        };
+        let appearance = resolve_effective_appearance(cleanup, &settings);
+        let output_format = resolve_effective_output(cleanup, settings.output);
         if cleanup.get_flag("candidates") {
             let root = cleanup
                 .get_one::<PathBuf>("candidate-root")
@@ -1401,10 +1613,15 @@ fn dispatch(
                 .map_or_else(|| Path::new("."), PathBuf::as_path);
             let result =
                 candidate_cli::report(cleanup, root, |snapshot| report_scan(snapshot, appearance))
-                    .and_then(|report| candidate_cli::write(cleanup, &report, &mut stdout.lock()));
+                    .and_then(|report| {
+                        candidate_cli::write(cleanup, &report, &mut stdout.lock(), output_format)
+                    });
             return finish(result, appearance);
         }
-        return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
+        return finish(
+            cleanup_cli::run(cleanup, &mut stdout.lock(), output_format),
+            appearance,
+        );
     }
     if let Some(("tree", tree)) = matches.subcommand() {
         let stderr = io::stderr();
@@ -1417,40 +1634,72 @@ fn dispatch(
                     return ExitCode::from(2);
                 }
             };
-        return finish(tree_cli::run(&effective, appearance), appearance);
+        let settings = match config_cli::startup(&effective).and_then(|config| {
+            Ok(config.settings(config_cli::explicit_scope(&effective).as_ref())?)
+        }) {
+            Ok(settings) => settings,
+            Err(error) => return finish(Err(error), appearance),
+        };
+        let appearance = resolve_effective_appearance(&effective, &settings);
+        return finish(tree_cli::run(&effective, appearance, &settings), appearance);
     }
     let options = matches;
+    let startup_config = match config_cli::startup(options) {
+        Ok(config) => config,
+        Err(error) => return finish(Err(error), appearance),
+    };
+    let settings = match startup_config.settings(config_cli::explicit_scope(options).as_ref()) {
+        Ok(settings) => settings,
+        Err(error) => return finish(Err(error.into()), appearance),
+    };
+    let appearance = resolve_effective_appearance(options, &settings);
+    let output_palette = appearance.palette(&stdout);
+    let output_format = resolve_effective_output(options, settings.output);
     let root = options
         .get_one::<PathBuf>("path")
         .or_else(|| options.get_one::<PathBuf>("scan"))
         .map_or_else(|| Path::new("."), PathBuf::as_path);
-    let metric = match options.get_one::<String>("metric").map(String::as_str) {
-        Some("apparent") => ByteMetric::Apparent,
-        _ => ByteMetric::Allocated,
+    let metric = if cli_value_present(options, "metric") {
+        match options.get_one::<String>("metric").map(String::as_str) {
+            Some("apparent") => ByteMetric::Apparent,
+            _ => ByteMetric::Allocated,
+        }
+    } else {
+        settings.metric
     };
-    let age_source = match options.get_one::<String>("age").map(String::as_str) {
-        Some("birth") => AgeSource::Birth,
-        _ => AgeSource::Modification,
+    let age_source = if cli_value_present(options, "age") {
+        match options.get_one::<String>("age").map(String::as_str) {
+            Some("birth") => AgeSource::Birth,
+            _ => AgeSource::Modification,
+        }
+    } else {
+        settings.age
     };
-    let glyphs = resolve_glyphs(
-        options.get_one::<String>("glyphs").map(String::as_str),
-        options.value_source("glyphs") == Some(clap_builder::parser::ValueSource::DefaultValue),
+    let glyphs = resolve_effective_glyphs(
+        options,
+        settings.glyphs,
         options.get_flag("tui")
             || (options.get_one::<PathBuf>("output-file").is_none() && io::stdout().is_terminal()),
-        zdirstat::util::terminal::supports_utf8(),
     );
+    let tui_icon_style = match settings.icons {
+        IconPreference::Nerd => Some(IconStyle::Nerd),
+        IconPreference::Emoji => Some(IconStyle::Emoji),
+        IconPreference::Ascii => Some(IconStyle::Ascii),
+        IconPreference::Auto | IconPreference::Always | IconPreference::Never => None,
+    };
     let map_options = tui::Options {
         metric,
         age_source,
         glyphs,
-        mouse: !options.get_flag("no-mouse"),
-        read_only: options.get_flag("read-only"),
+        icon_style: tui_icon_style,
+        mouse: !options.get_flag("no-mouse") && settings.mouse,
+        read_only: options.get_flag("read-only") || settings.read_only,
         ..tui::Options::default()
     };
     let fps = options
         .get_one::<std::num::NonZeroU16>("fps")
         .copied()
-        .unwrap_or(std::num::NonZeroU16::new(20).unwrap());
+        .unwrap_or(settings.fps);
     if let Some(roots) = options.get_many::<PathBuf>("root") {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -1458,7 +1707,11 @@ fn dispatch(
             for path in roots {
                 let snapshot = local_input::open_with_ntfs_and_glyphs(
                     path,
-                    resolve_requested_scan_method_mft(options, path),
+                    resolve_requested_scan_method_mft_with_default(
+                        options,
+                        path,
+                        settings.scan_method,
+                    ),
                     glyphs == Glyphs::Utf8,
                 )?;
                 report_scan(&snapshot, appearance);
@@ -1490,7 +1743,7 @@ fn dispatch(
     }
     if options.contains_id("view") {
         return finish(
-            query_cli::run(options, map_options, output_palette, fps),
+            query_cli::run(options, map_options, output_palette, fps, output_format),
             appearance,
         );
     }
@@ -1507,6 +1760,8 @@ fn dispatch(
                 let vim = config.open(config_cli::scope(options))?.vim_bindings()?;
                 tui::run_volumes_at(&report, glyphs, output_palette, vim, fps)
             })
+        } else if output_format == OutputFormat::Json {
+            json_output::write_volumes_json(&mut stdout.lock(), &report)
         } else {
             let mut stdout = stdout.lock();
             report
@@ -1657,7 +1912,8 @@ fn dispatch(
             let database = (mode != ScanMode::LocalScan)
                 .then(|| api_cli::local_database(options))
                 .transpose()?;
-            let ntfs_mft = resolve_scan_method_mft(options, &root);
+            let ntfs_mft =
+                resolve_scan_method_mft_with_default(options, &root, settings.scan_method);
             tui::run_local_scanning(
                 root,
                 database,
@@ -1731,7 +1987,7 @@ fn dispatch(
         return finish(result, appearance);
     }
     let mut output = if !options.get_flag("tui") {
-        match Output::resolve(options, metric) {
+        match Output::resolve(options, metric, output_format) {
             Ok(output) => Some(output),
             Err(error) => {
                 diagnostic(
@@ -1841,7 +2097,7 @@ fn dispatch(
         && !show_cli_preview
         && matches!(
             output,
-            Some(Output::Stdout | Output::Text(_) | Output::Png(_, _))
+            Some(Output::Stdout | Output::Json | Output::Text(_) | Output::Png(_, _))
         )
     {
         match api_cli::use_local_mft(options, root) {
@@ -1883,7 +2139,11 @@ fn dispatch(
                 } else {
                     local_input::open_with_options(
                         root,
-                        resolve_requested_scan_method_mft(options, root),
+                        resolve_requested_scan_method_mft_with_default(
+                            options,
+                            root,
+                            settings.scan_method,
+                        ),
                         glyphs == Glyphs::Utf8,
                         metric == ByteMetric::Apparent,
                     )
@@ -1972,6 +2232,7 @@ fn dispatch(
                     projection,
                     output.take().expect("output selected"),
                     metric,
+                    age_source,
                     glyphs,
                     appearance,
                     metrics,
@@ -2030,7 +2291,11 @@ fn dispatch(
                 } else {
                     local_input::open_with_options(
                         root,
-                        resolve_requested_scan_method_mft(options, root),
+                        resolve_requested_scan_method_mft_with_default(
+                            options,
+                            root,
+                            settings.scan_method,
+                        ),
                         glyphs == Glyphs::Utf8,
                         metric == ByteMetric::Apparent,
                     )
@@ -2143,7 +2408,11 @@ fn dispatch(
                     } else {
                         local_input::open_with_preview(
                             root,
-                            resolve_requested_scan_method_mft(options, root),
+                            resolve_requested_scan_method_mft_with_default(
+                                options,
+                                root,
+                                settings.scan_method,
+                            ),
                             glyphs == Glyphs::Utf8,
                             metric == ByteMetric::Apparent,
                             cancellation.clone(),
@@ -2183,7 +2452,11 @@ fn dispatch(
                 } else {
                     local_input::open_with_options(
                         root,
-                        resolve_requested_scan_method_mft(options, root),
+                        resolve_requested_scan_method_mft_with_default(
+                            options,
+                            root,
+                            settings.scan_method,
+                        ),
                         glyphs == Glyphs::Utf8,
                         output.is_some() && metric == ByteMetric::Apparent,
                     )

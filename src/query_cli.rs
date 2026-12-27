@@ -11,6 +11,7 @@ use clap_builder::{
 };
 use serde_json::{Value, json};
 use zdirstat::{
+    config::OutputFormat,
     map::{Glyphs, escape_label},
     palette::TerminalPalette,
     query::{self, Backend, Filters, Hit, Page, Query, View},
@@ -80,6 +81,7 @@ pub fn run(
     map_options: Options,
     palette: TerminalPalette,
     fps: NonZeroU16,
+    output_format: OutputFormat,
 ) -> Result<(), FrameError> {
     let view = match args.get_one::<String>("view").map(String::as_str) {
         Some("search") => View::Search,
@@ -169,6 +171,23 @@ pub fn run(
         );
     }
 
+    let results_mode = args.get_one::<String>("results").map(String::as_str);
+    let cli_json = crate::flag_is_set(args, "json");
+    let cli_text = crate::flag_is_set(args, "text");
+    if cli_json && matches!(results_mode, Some("table" | "paths0")) {
+        return Err(format!("--json conflicts with --results {}", results_mode.unwrap()).into());
+    }
+    if cli_text && matches!(results_mode, Some("json" | "paths0")) {
+        return Err(format!("--text conflicts with --results {}", results_mode.unwrap()).into());
+    }
+    let effective_results = match results_mode {
+        Some(mode) => mode,
+        None if cli_json => "json",
+        None if cli_text => "table",
+        None if output_format == OutputFormat::Json => "json",
+        None => "table",
+    };
+
     let kind = if database.is_some() {
         zdirstat::loading::LoadingKind::LocalIndex
     } else {
@@ -185,9 +204,9 @@ pub fn run(
     progress.finish();
     drop(animation);
     let mut out = io::stdout().lock();
-    let result = match args.get_one::<String>("results").map(String::as_str) {
-        Some("json") => write_json(&mut out, &page),
-        Some("paths0") => write_paths(&mut out, &page),
+    let result = match effective_results {
+        "json" => write_json(&mut out, &page),
+        "paths0" => write_paths(&mut out, &page),
         _ => write_table(&mut out, &page, map_options.glyphs),
     }
     .and_then(|()| out.flush().map_err(Into::into));
@@ -199,9 +218,7 @@ pub fn run(
         return Ok(());
     }
     result?;
-    if args
-        .get_one::<String>("results")
-        .is_none_or(|mode| mode != "json")
+    if effective_results != "json"
         && let Some(cursor) = &page.next
     {
         writeln!(io::stderr().lock(), "Next page: --cursor {cursor}")?;

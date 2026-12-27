@@ -445,8 +445,8 @@ fn short_origin(origin: &Origin) -> &str {
         Origin::File(scope, _) => scope.name(),
         Origin::Default => "default",
         Origin::Personal => "personal profile",
-        Origin::Environment => "environment",
-        Origin::Dotenv(_) => "dotenv",
+        Origin::Environment | Origin::EnvironmentVar(_) => "environment",
+        Origin::Dotenv(_) | Origin::DotenvVar(_, _) => "dotenv",
         Origin::CommandLine => "command line",
         Origin::Merged => "merged",
     }

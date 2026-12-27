@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    api::{Client, DirectorySort, MAX_QUERY_PAGE, SortedDirectoryRequest},
+    api::{Client, DirectorySort, MAX_QUERY_PAGE, RootSortedDirectoryRequest},
     index::{Read, Revision},
     snapshot::{ByteMetric, Bytes, Entry, EntryId, EntryKind, Snapshot},
 };
@@ -59,9 +59,23 @@ pub trait TreeDirectorySource {
         limit: u32,
     ) -> Result<SortedChildren, TreeError>;
 
+    /// Return the total number of direct children of `parent` without
+    /// materializing or sorting child entries.
+    ///
+    /// Like [`Self::children`], calling this consumes `parent` from any
+    /// stateful traversal table.
+    fn child_count(
+        &mut self,
+        parent: EntryId,
+        sort: TreeSort,
+        metric: ByteMetric,
+    ) -> Result<u64, TreeError> {
+        Ok(self.children(parent, sort, metric, 0)?.total)
+    }
+
     /// Notify the source that a previously returned directory candidate will
-    /// never be expanded via [`Self::children`], allowing stateful sources to
-    /// release retained traversal metadata.
+    /// never be expanded via [`Self::children`] or queried via [`Self::child_count`],
+    /// allowing stateful sources to release retained traversal metadata.
     fn discard_candidate(&mut self, _id: EntryId) {}
 }
 
@@ -82,6 +96,15 @@ impl TreeDirectorySource for SnapshotTreeSource<'_> {
 
     fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a Path {
         self.0.display_path(entry)
+    }
+
+    fn child_count(
+        &mut self,
+        parent: EntryId,
+        _sort: TreeSort,
+        _metric: ByteMetric,
+    ) -> Result<u64, TreeError> {
+        Ok(self.0.children(parent).count() as u64)
     }
 
     fn children(
@@ -225,12 +248,13 @@ impl TreeDirectorySource for IndexReadTreeSource<'_> {
     }
 }
 
-/// Bounded tree source backed by a remote or in-process API `Client` via `/v1/sorted-directory`.
+/// Bounded tree source backed by a remote or in-process API `Client` via `/v1/root-sorted-directory`,
+/// pinned to a single root's committed revision so unrelated root commits do not interrupt pagination.
 pub struct ClientTreeSource<'a> {
     client: &'a Client,
     runtime: &'a tokio::runtime::Runtime,
     index_root: PathBuf,
-    watermark: Revision,
+    revision: Revision,
     root: Entry,
 }
 
@@ -239,14 +263,14 @@ impl<'a> ClientTreeSource<'a> {
         client: &'a Client,
         runtime: &'a tokio::runtime::Runtime,
         index_root: PathBuf,
-        watermark: Revision,
+        revision: Revision,
         root: Entry,
     ) -> Self {
         Self {
             client,
             runtime,
             index_root,
-            watermark,
+            revision,
             root,
         }
     }
@@ -255,8 +279,8 @@ impl<'a> ClientTreeSource<'a> {
         &self.index_root
     }
 
-    pub fn watermark(&self) -> Revision {
-        self.watermark
+    pub fn revision(&self) -> Revision {
+        self.revision
     }
 }
 
@@ -274,28 +298,33 @@ impl TreeDirectorySource for ClientTreeSource<'_> {
     ) -> Result<SortedChildren, TreeError> {
         let directory_sort = DirectorySort::from(sort);
         if limit == 0 {
-            let page =
-                self.runtime
-                    .block_on(self.client.sorted_directory(&SortedDirectoryRequest {
-                        root: self.index_root.clone(),
-                        directory: parent,
-                        watermark: self.watermark,
-                        sort: directory_sort,
-                        metric,
-                        after: None,
-                        before: None,
-                        last: false,
-                        limit: 1,
-                    }))?;
-            if page.watermark != self.watermark {
+            let page = self.runtime.block_on(self.client.root_sorted_directory(
+                &RootSortedDirectoryRequest {
+                    root: self.index_root.clone(),
+                    directory: parent,
+                    revision: self.revision,
+                    sort: directory_sort,
+                    metric,
+                    after: None,
+                    before: None,
+                    last: false,
+                    limit: 1,
+                },
+            ))?;
+            if page.watermark < self.revision {
                 return Err(TreeError::Api(crate::api::Error::Response {
                     status: 409,
                     code: "watermark_changed".to_owned(),
                     message: format!(
-                        "sorted directory watermark changed from {} to {}",
-                        self.watermark.0, page.watermark.0
+                        "sorted directory watermark {} precedes pinned root revision {}",
+                        page.watermark.0, self.revision.0
                     ),
                 }));
+            }
+            if page.directory.entry.id != parent {
+                return Err(TreeError::Message(
+                    "sorted directory response did not match requested directory".to_owned(),
+                ));
             }
             return Ok(SortedChildren {
                 entries: Vec::new(),
@@ -310,28 +339,33 @@ impl TreeDirectorySource for ClientTreeSource<'_> {
 
         while entries.len() < target {
             let page_limit = (target - entries.len()).min(MAX_QUERY_PAGE as usize) as u32;
-            let page =
-                self.runtime
-                    .block_on(self.client.sorted_directory(&SortedDirectoryRequest {
-                        root: self.index_root.clone(),
-                        directory: parent,
-                        watermark: self.watermark,
-                        sort: directory_sort,
-                        metric,
-                        after,
-                        before: None,
-                        last: false,
-                        limit: page_limit,
-                    }))?;
-            if page.watermark != self.watermark {
+            let page = self.runtime.block_on(self.client.root_sorted_directory(
+                &RootSortedDirectoryRequest {
+                    root: self.index_root.clone(),
+                    directory: parent,
+                    revision: self.revision,
+                    sort: directory_sort,
+                    metric,
+                    after,
+                    before: None,
+                    last: false,
+                    limit: page_limit,
+                },
+            ))?;
+            if page.watermark < self.revision {
                 return Err(TreeError::Api(crate::api::Error::Response {
                     status: 409,
                     code: "watermark_changed".to_owned(),
                     message: format!(
-                        "sorted directory watermark changed from {} to {}",
-                        self.watermark.0, page.watermark.0
+                        "sorted directory watermark {} precedes pinned root revision {}",
+                        page.watermark.0, self.revision.0
                     ),
                 }));
+            }
+            if page.directory.entry.id != parent {
+                return Err(TreeError::Message(
+                    "sorted directory response did not match requested directory".to_owned(),
+                ));
             }
             total = page.total;
             if page.children.is_empty() {
@@ -361,6 +395,7 @@ impl TreeDirectorySource for ClientTreeSource<'_> {
 pub struct TreeOptions {
     pub max_depth: usize,
     pub limit: usize,
+    pub summarize: bool,
     pub sort: TreeSort,
     pub metric: ByteMetric,
 }
@@ -368,9 +403,10 @@ pub struct TreeOptions {
 impl Default for TreeOptions {
     fn default() -> Self {
         Self {
-            max_depth: 3,
+            max_depth: 4,
             limit: 20,
-            sort: TreeSort::Size,
+            summarize: false,
+            sort: TreeSort::SizeAscending,
             metric: ByteMetric::Allocated,
         }
     }
@@ -396,6 +432,7 @@ pub struct BoundedTree {
     pub sort: TreeSort,
     pub max_depth: usize,
     pub limit: usize,
+    pub summarize: bool,
     pub lines: Vec<TreeLine>,
 }
 
@@ -414,6 +451,7 @@ pub enum TreeLineKind {
         entry: Entry,
         display_path: PathBuf,
         expanded: bool,
+        child_count: Option<u64>,
     },
     More {
         omitted: u64,
@@ -491,7 +529,15 @@ enum EmitFrame {
     },
 }
 
-/// Build a bounded best-first tree from any `TreeDirectorySource`.
+/// Build a tree from any `TreeDirectorySource`.
+///
+/// When `options.summarize` is `false` (default), all entries on every level up
+/// to `options.max_depth` are included with no `More` truncation rows. When
+/// `options.summarize` is `true`, a bounded best-first selection keeps at most
+/// `options.limit` descendant entries and emits `More` rows for omitted siblings.
+/// Under `TreeSort::SizeAscending`, summarization still selects the largest
+/// entries while ordering displayed siblings smallest-to-largest so the biggest
+/// items appear at the bottom.
 pub fn build_tree<S: TreeDirectorySource>(
     source: &mut S,
     options: TreeOptions,
@@ -499,11 +545,21 @@ pub fn build_tree<S: TreeDirectorySource>(
     let root = source.root().clone();
     let root_display_path = source.display_path(&root).to_path_buf();
     let effective = effective_metric(&root, options.metric);
+    let selection_sort = if options.summarize && options.sort == TreeSort::SizeAscending {
+        TreeSort::Size
+    } else {
+        options.sort
+    };
 
-    if options.max_depth == 0 || options.limit == 0 || root.kind != EntryKind::Directory {
-        if root.kind == EntryKind::Directory {
-            source.discard_candidate(root.id);
-        }
+    if options.max_depth == 0
+        || (options.summarize && options.limit == 0)
+        || root.kind != EntryKind::Directory
+    {
+        let child_count = if root.kind == EntryKind::Directory {
+            Some(source.child_count(root.id, selection_sort, effective)?)
+        } else {
+            None
+        };
         return Ok(BoundedTree {
             root: root.clone(),
             root_display_path: root_display_path.clone(),
@@ -512,6 +568,7 @@ pub fn build_tree<S: TreeDirectorySource>(
             sort: options.sort,
             max_depth: options.max_depth,
             limit: options.limit,
+            summarize: options.summarize,
             lines: vec![TreeLine {
                 depth: 0,
                 ancestors_continue: Vec::new(),
@@ -520,6 +577,7 @@ pub fn build_tree<S: TreeDirectorySource>(
                     entry: root,
                     display_path: root_display_path,
                     expanded: false,
+                    child_count,
                 },
             }],
         });
@@ -527,86 +585,113 @@ pub fn build_tree<S: TreeDirectorySource>(
 
     let mut total_children: HashMap<EntryId, u64> = HashMap::new();
     let mut selected_children: HashMap<EntryId, Vec<(Entry, PathBuf)>> = HashMap::new();
-    let mut frontier: BTreeSet<BestFirstCandidate> = BTreeSet::new();
-
-    let root_page = source.children(
-        root.id,
-        options.sort,
-        effective,
-        u32::try_from(options.limit).unwrap_or(u32::MAX),
-    )?;
-    total_children.insert(root.id, root_page.total);
-    for child in root_page.entries {
-        if let Some(discarded) = push_bounded_candidate(
-            &mut frontier,
-            BestFirstCandidate {
-                parent: root.id,
-                entry: child,
-                depth: 1,
-                sort: options.sort,
-                metric: effective,
-            },
-            options.limit,
-        ) && discarded.entry.kind == EntryKind::Directory
-        {
-            source.discard_candidate(discarded.entry.id);
-        }
-    }
-
     let mut selected_count = 0usize;
-    while selected_count < options.limit {
-        let Some(candidate) = frontier.pop_first() else {
-            break;
-        };
-        let entry = candidate.entry;
-        let display_path = source.display_path(&entry).to_path_buf();
-        let entry_id = entry.id;
-        let entry_kind = entry.kind;
-        let depth = candidate.depth;
 
-        selected_children
-            .entry(candidate.parent)
-            .or_default()
-            .push((entry, display_path));
-        selected_count += 1;
+    if options.summarize {
+        let mut frontier: BTreeSet<BestFirstCandidate> = BTreeSet::new();
 
-        let remaining = options.limit - selected_count;
-        while frontier.len() > remaining {
-            if let Some(evicted) = frontier.pop_last()
-                && evicted.entry.kind == EntryKind::Directory
+        let root_page = source.children(
+            root.id,
+            selection_sort,
+            effective,
+            u32::try_from(options.limit).unwrap_or(u32::MAX),
+        )?;
+        total_children.insert(root.id, root_page.total);
+        for child in root_page.entries {
+            if let Some(discarded) = push_bounded_candidate(
+                &mut frontier,
+                BestFirstCandidate {
+                    parent: root.id,
+                    entry: child,
+                    depth: 1,
+                    sort: selection_sort,
+                    metric: effective,
+                },
+                options.limit,
+            ) && discarded.entry.kind == EntryKind::Directory
             {
-                source.discard_candidate(evicted.entry.id);
+                source.discard_candidate(discarded.entry.id);
             }
         }
 
-        if entry_kind == EntryKind::Directory {
-            if depth < options.max_depth && remaining > 0 {
-                let page = source.children(
-                    entry_id,
-                    options.sort,
-                    effective,
-                    u32::try_from(remaining).unwrap_or(u32::MAX),
-                )?;
-                total_children.insert(entry_id, page.total);
-                for child in page.entries {
-                    if let Some(discarded) = push_bounded_candidate(
-                        &mut frontier,
-                        BestFirstCandidate {
-                            parent: entry_id,
-                            entry: child,
-                            depth: depth + 1,
-                            sort: options.sort,
-                            metric: effective,
-                        },
-                        remaining,
-                    ) && discarded.entry.kind == EntryKind::Directory
-                    {
-                        source.discard_candidate(discarded.entry.id);
+        while selected_count < options.limit {
+            let Some(candidate) = frontier.pop_first() else {
+                break;
+            };
+            let entry = candidate.entry;
+            let display_path = source.display_path(&entry).to_path_buf();
+            let entry_id = entry.id;
+            let entry_kind = entry.kind;
+            let depth = candidate.depth;
+
+            selected_children
+                .entry(candidate.parent)
+                .or_default()
+                .push((entry, display_path));
+            selected_count += 1;
+
+            let remaining = options.limit - selected_count;
+            while frontier.len() > remaining {
+                if let Some(evicted) = frontier.pop_last()
+                    && evicted.entry.kind == EntryKind::Directory
+                {
+                    source.discard_candidate(evicted.entry.id);
+                }
+            }
+
+            if entry_kind == EntryKind::Directory {
+                if depth < options.max_depth && remaining > 0 {
+                    let page = source.children(
+                        entry_id,
+                        selection_sort,
+                        effective,
+                        u32::try_from(remaining).unwrap_or(u32::MAX),
+                    )?;
+                    total_children.insert(entry_id, page.total);
+                    for child in page.entries {
+                        if let Some(discarded) = push_bounded_candidate(
+                            &mut frontier,
+                            BestFirstCandidate {
+                                parent: entry_id,
+                                entry: child,
+                                depth: depth + 1,
+                                sort: selection_sort,
+                                metric: effective,
+                            },
+                            remaining,
+                        ) && discarded.entry.kind == EntryKind::Directory
+                        {
+                            source.discard_candidate(discarded.entry.id);
+                        }
+                    }
+                } else {
+                    let count = source.child_count(entry_id, selection_sort, effective)?;
+                    total_children.insert(entry_id, count);
+                }
+            }
+        }
+    } else {
+        let mut pending_dirs = vec![(root.id, 0usize)];
+        while let Some((dir_id, depth)) = pending_dirs.pop() {
+            let page = source.children(dir_id, options.sort, effective, u32::MAX)?;
+            total_children.insert(dir_id, page.total);
+            let mut children_vec = Vec::with_capacity(page.entries.len());
+            for child in page.entries {
+                let display_path = source.display_path(&child).to_path_buf();
+                let child_id = child.id;
+                let is_dir = child.kind == EntryKind::Directory;
+                children_vec.push((child, display_path));
+                selected_count += 1;
+                if is_dir {
+                    if depth + 1 < options.max_depth {
+                        pending_dirs.push((child_id, depth + 1));
+                    } else {
+                        let count = source.child_count(child_id, options.sort, effective)?;
+                        total_children.insert(child_id, count);
                     }
                 }
-            } else {
-                source.discard_candidate(entry_id);
             }
+            selected_children.insert(dir_id, children_vec);
         }
     }
 
@@ -630,6 +715,9 @@ pub fn build_tree<S: TreeDirectorySource>(
                 is_last,
             } => {
                 let entry = *entry;
+                let child_count = (entry.kind == EntryKind::Directory)
+                    .then(|| total_children.get(&entry.id).copied())
+                    .flatten();
                 let mut children = selected_children.remove(&entry.id).unwrap_or_default();
                 children.sort_unstable_by(|left, right| {
                     options.sort.compare_entries(&left.0, &right.0, effective)
@@ -640,9 +728,11 @@ pub fn build_tree<S: TreeDirectorySource>(
                     .copied()
                     .unwrap_or(0)
                     .saturating_sub(shown as u64);
-                let emit_more =
-                    omitted > 0 && (shown > 0 || (entry.id == root_id && options.max_depth > 0));
+                let emit_more = options.summarize
+                    && omitted > 0
+                    && (shown > 0 || (entry.id == root_id && options.max_depth > 0));
                 let expanded = shown > 0 || emit_more;
+                let more_first = emit_more && options.sort == TreeSort::SizeAscending;
 
                 lines.push(TreeLine {
                     depth,
@@ -652,6 +742,7 @@ pub fn build_tree<S: TreeDirectorySource>(
                         entry,
                         display_path,
                         expanded,
+                        child_count,
                     },
                 });
 
@@ -660,7 +751,7 @@ pub fn build_tree<S: TreeDirectorySource>(
                     if depth > 0 {
                         child_ancestors.push(!is_last);
                     }
-                    if emit_more {
+                    if emit_more && !more_first {
                         stack.push(EmitFrame::More {
                             omitted,
                             depth: depth + 1,
@@ -671,13 +762,21 @@ pub fn build_tree<S: TreeDirectorySource>(
                     for (index, (child_entry, child_display_path)) in
                         children.into_iter().enumerate().rev()
                     {
-                        let child_is_last = !emit_more && index + 1 == shown;
+                        let child_is_last = (more_first || !emit_more) && index + 1 == shown;
                         stack.push(EmitFrame::Entry {
                             entry: Box::new(child_entry),
                             display_path: child_display_path,
                             depth: depth + 1,
                             ancestors_continue: child_ancestors.clone(),
                             is_last: child_is_last,
+                        });
+                    }
+                    if more_first {
+                        stack.push(EmitFrame::More {
+                            omitted,
+                            depth: depth + 1,
+                            ancestors_continue: child_ancestors,
+                            is_last: shown == 0,
                         });
                     }
                 }
@@ -706,6 +805,7 @@ pub fn build_tree<S: TreeDirectorySource>(
         sort: options.sort,
         max_depth: options.max_depth,
         limit: options.limit,
+        summarize: options.summarize,
         lines,
     })
 }
@@ -906,6 +1006,7 @@ mod tests {
                 TreeOptions {
                     max_depth: 1,
                     limit: 10,
+                    summarize: false,
                     sort,
                     metric: ByteMetric::Allocated,
                 },
@@ -1055,12 +1156,14 @@ mod tests {
         )
         .unwrap();
 
-        // depth = 0 -> root only, collapsed
+        // depth = 0 -> root only, collapsed, with direct child count = 3
         let d0 = build_snapshot_tree(
             &snapshot,
             TreeOptions {
                 max_depth: 0,
                 limit: 20,
+                summarize: true,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1073,16 +1176,19 @@ mod tests {
             d0.lines[0].kind,
             TreeLineKind::Entry {
                 expanded: false,
+                child_count: Some(3),
                 ..
             }
         ));
 
-        // limit = 0 -> root only, collapsed
+        // limit = 0 with summarize=true -> root only, collapsed, with direct child count = 3
         let l0 = build_snapshot_tree(
             &snapshot,
             TreeOptions {
                 max_depth: 3,
                 limit: 0,
+                summarize: true,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1092,16 +1198,19 @@ mod tests {
             l0.lines[0].kind,
             TreeLineKind::Entry {
                 expanded: false,
+                child_count: Some(3),
                 ..
             }
         ));
 
-        // depth = 1, limit = 1 -> root, a/, ...2 more
+        // depth = 1, limit = 1, summarize=true -> root, a/, ...2 more
         let d1l1 = build_snapshot_tree(
             &snapshot,
             TreeOptions {
                 max_depth: 1,
                 limit: 1,
+                summarize: true,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1109,13 +1218,18 @@ mod tests {
         assert_eq!(line_names(&d1l1), vec!["root", "a", "...2"]);
         assert!(matches!(
             d1l1.lines[0].kind,
-            TreeLineKind::Entry { expanded: true, .. }
+            TreeLineKind::Entry {
+                expanded: true,
+                child_count: Some(3),
+                ..
+            }
         ));
         assert!(!d1l1.lines[1].is_last);
         assert!(matches!(
             d1l1.lines[1].kind,
             TreeLineKind::Entry {
                 expanded: false,
+                child_count: Some(3),
                 ..
             }
         ));
@@ -1123,7 +1237,7 @@ mod tests {
         assert_eq!(d1l1.lines[2].depth, 1);
         assert!(d1l1.lines[2].ancestors_continue.is_empty());
 
-        // depth = 3, limit = 3:
+        // depth = 3, limit = 3, summarize=true:
         // Pop order: a (600) -> push a1(400), a2(150); pop a1 (400) -> push leaf1(350); pop leaf1 (350).
         // Selected: a (under root, omitted 2), a1 (under a, omitted 2), leaf1 (under a1, omitted 1).
         let d3l3 = build_snapshot_tree(
@@ -1131,6 +1245,8 @@ mod tests {
             TreeOptions {
                 max_depth: 3,
                 limit: 3,
+                summarize: true,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1174,12 +1290,41 @@ mod tests {
             }
         }
 
-        // depth = 2, limit = 20 -> all nodes at depth <= 2, no omitted lines at depth 2 dirs (a1 has 0 selected children)
+        // summarize=true + SizeAscending selects the same top-3 biggest entries
+        // and places `More` rows BEFORE kept entries so the biggest items appear last.
+        let d3l3_asc = build_snapshot_tree(
+            &snapshot,
+            TreeOptions {
+                max_depth: 3,
+                limit: 3,
+                summarize: true,
+                sort: TreeSort::SizeAscending,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            line_names(&d3l3_asc),
+            vec!["root", "...2", "a", "...2", "a1", "...1", "leaf1"]
+        );
+        assert!(!d3l3_asc.lines[1].is_last); // ...2 under root
+        assert!(d3l3_asc.lines[2].is_last); // a is last under root
+        assert_eq!(d3l3_asc.lines[3].ancestors_continue, vec![false]); // ...2 under a
+        assert!(!d3l3_asc.lines[3].is_last);
+        assert!(d3l3_asc.lines[4].is_last); // a1 is last under a
+        assert_eq!(d3l3_asc.lines[5].ancestors_continue, vec![false, false]); // ...1 under a1
+        assert!(!d3l3_asc.lines[5].is_last);
+        assert!(d3l3_asc.lines[6].is_last); // leaf1 is last under a1
+
+        // depth = 2, summarize=false (even with limit=1) -> ALL nodes at depth <= 2, zero More rows,
+        // and collapsed depth-2 dir `a1` still has its exact direct child_count = Some(2).
         let d2 = build_snapshot_tree(
             &snapshot,
             TreeOptions {
                 max_depth: 2,
-                limit: 20,
+                limit: 1,
+                summarize: false,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1188,6 +1333,14 @@ mod tests {
             line_names(&d2),
             vec!["root", "a", "a1", "a2", "a3", "b", "b1", "b2", "c"]
         );
+        assert!(matches!(
+            d2.lines[2].kind,
+            TreeLineKind::Entry {
+                expanded: false,
+                child_count: Some(2),
+                ..
+            }
+        ));
         // `b` is NOT last (followed by `c`), so `b1` and `b2` have ancestors_continue = [true].
         let b1 = &d2.lines[6];
         let b2 = &d2.lines[7];
@@ -1199,12 +1352,13 @@ mod tests {
         assert!(d2.lines[8].is_last);
         assert!(d2.lines[8].ancestors_continue.is_empty());
 
-        // depth = 3, limit = 20 -> full tree, zero More lines
+        // Default options (max_depth=4, summarize=false, sort=SizeAscending) -> full tree
+        // with biggest items at the bottom and zero More lines.
         let full = build_snapshot_tree(&snapshot, TreeOptions::default()).unwrap();
         assert_eq!(
             line_names(&full),
             vec![
-                "root", "a", "a1", "leaf1", "leaf2", "a2", "a3", "b", "b1", "b2", "c"
+                "root", "c", "b", "b2", "b1", "a", "a3", "a2", "a1", "leaf2", "leaf1"
             ]
         );
         assert!(
@@ -1283,6 +1437,8 @@ mod tests {
             TreeOptions {
                 max_depth: 3,
                 limit: 2,
+                summarize: true,
+                sort: TreeSort::Size,
                 ..Default::default()
             },
         )
@@ -1292,6 +1448,7 @@ mod tests {
             tree.lines[1].kind,
             TreeLineKind::Entry {
                 expanded: false,
+                child_count: Some(3),
                 ..
             }
         ));
@@ -1426,7 +1583,14 @@ mod tests {
         )
         .unwrap();
 
-        let tree = build_snapshot_tree(&snapshot, TreeOptions::default()).unwrap();
+        let tree = build_snapshot_tree(
+            &snapshot,
+            TreeOptions {
+                sort: TreeSort::Size,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(tree.effective_metric, ByteMetric::Allocated);
         assert_eq!(
             line_names(&tree),
@@ -1488,72 +1652,78 @@ mod tests {
             .build()
             .unwrap();
 
-        let normalize =
-            |tree: &BoundedTree| -> Vec<(usize, Vec<bool>, bool, String, ByteSizes, bool)> {
-                tree.lines
-                    .iter()
-                    .map(|line| match &line.kind {
-                        TreeLineKind::Entry {
-                            entry,
-                            display_path,
-                            expanded,
-                        } => (
-                            line.depth,
-                            line.ancestors_continue.clone(),
-                            line.is_last,
-                            display_path.display().to_string(),
-                            entry.subtree_bytes,
-                            *expanded,
-                        ),
-                        TreeLineKind::More { omitted } => (
-                            line.depth,
-                            line.ancestors_continue.clone(),
-                            line.is_last,
-                            format!("more:{omitted}"),
-                            ByteSizes {
-                                apparent: Bytes::Unknown,
-                                allocated: Bytes::Unknown,
-                            },
-                            false,
-                        ),
-                    })
-                    .collect()
-            };
+        type NormalizedLine = (usize, Vec<bool>, bool, String, ByteSizes, bool, Option<u64>);
+        let normalize = |tree: &BoundedTree| -> Vec<NormalizedLine> {
+            tree.lines
+                .iter()
+                .map(|line| match &line.kind {
+                    TreeLineKind::Entry {
+                        entry,
+                        display_path,
+                        expanded,
+                        child_count,
+                    } => (
+                        line.depth,
+                        line.ancestors_continue.clone(),
+                        line.is_last,
+                        display_path.display().to_string(),
+                        entry.subtree_bytes,
+                        *expanded,
+                        *child_count,
+                    ),
+                    TreeLineKind::More { omitted } => (
+                        line.depth,
+                        line.ancestors_continue.clone(),
+                        line.is_last,
+                        format!("more:{omitted}"),
+                        ByteSizes {
+                            apparent: Bytes::Unknown,
+                            allocated: Bytes::Unknown,
+                        },
+                        false,
+                        None,
+                    ),
+                })
+                .collect()
+        };
 
         for sort in ALL_SORTS {
             for metric in [ByteMetric::Allocated, ByteMetric::Apparent] {
-                for (max_depth, limit) in [(0, 20), (1, 2), (2, 4), (3, 3), (3, 20)] {
-                    let options = TreeOptions {
-                        max_depth,
-                        limit,
-                        sort,
-                        metric,
-                    };
-                    let mut snap_source = SnapshotTreeSource::new(&snapshot);
-                    let mut idx_source =
-                        IndexReadTreeSource::new(&read, root.clone(), indexed_root.clone());
-                    let mut client_source = ClientTreeSource::new(
-                        &client,
-                        &runtime,
-                        root.clone(),
-                        watermark,
-                        indexed_root.clone(),
-                    );
+                for summarize in [false, true] {
+                    for (max_depth, limit) in [(0, 20), (1, 2), (2, 4), (3, 3), (3, 20)] {
+                        let options = TreeOptions {
+                            max_depth,
+                            limit,
+                            summarize,
+                            sort,
+                            metric,
+                        };
+                        let mut snap_source = SnapshotTreeSource::new(&snapshot);
+                        let mut idx_source =
+                            IndexReadTreeSource::new(&read, root.clone(), indexed_root.clone());
+                        let mut client_source = ClientTreeSource::new(
+                            &client,
+                            &runtime,
+                            root.clone(),
+                            watermark,
+                            indexed_root.clone(),
+                        );
 
-                    let snap_tree = build_tree(&mut snap_source, options).unwrap();
-                    let idx_tree = build_tree(&mut idx_source, options).unwrap();
-                    let client_tree = build_tree(&mut client_source, options).unwrap();
+                        let snap_tree = build_tree(&mut snap_source, options).unwrap();
+                        let idx_tree = build_tree(&mut idx_source, options).unwrap();
+                        let client_tree = build_tree(&mut client_source, options).unwrap();
 
-                    assert_eq!(
-                        normalize(&snap_tree),
-                        normalize(&idx_tree),
-                        "snapshot vs index mismatch for sort={sort:?} metric={metric:?} depth={max_depth} limit={limit}"
-                    );
-                    assert_eq!(
-                        normalize(&idx_tree),
-                        normalize(&client_tree),
-                        "index vs client mismatch for sort={sort:?} metric={metric:?} depth={max_depth} limit={limit}"
-                    );
+                        assert_eq!(
+                            normalize(&snap_tree),
+                            normalize(&idx_tree),
+                            "snapshot vs index mismatch for sort={sort:?} metric={metric:?} summarize={summarize} depth={max_depth} limit={limit}"
+                        );
+                        assert_eq!(
+                            normalize(&idx_tree),
+                            normalize(&client_tree),
+                            "index vs client mismatch for sort={sort:?} metric={metric:?} summarize={summarize} depth={max_depth} limit={limit}"
+                        );
+                    }
                 }
             }
         }
@@ -1578,7 +1748,15 @@ mod tests {
 
         let read = index.read().unwrap();
         let indexed_root = read.by_path(&root, &root).unwrap().unwrap().entry;
-        let old_watermark = read.watermark();
+        let old_revision = read.root_revision(&root).unwrap();
+
+        // Commit an unrelated root so the global watermark advances ahead of `root`'s revision.
+        let other = dunce::canonicalize(temp.path()).unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("busy.txt"), b"busy").unwrap();
+        let other_update = index.scan(&other, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[other_update]).unwrap();
+        assert!(index.read().unwrap().watermark() > old_revision);
 
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
         let client = Client::in_process(api.clone());
@@ -1587,12 +1765,13 @@ mod tests {
             .build()
             .unwrap();
 
-        // Request 540 children (> MAX_QUERY_PAGE = 512) to verify multi-page cursor continuation.
+        // Request 540 children (> MAX_QUERY_PAGE = 512) to verify multi-page cursor continuation
+        // remains valid even when the global watermark is ahead of this root's revision.
         let mut client_source = ClientTreeSource::new(
             &client,
             &runtime,
             root.clone(),
-            old_watermark,
+            old_revision,
             indexed_root.clone(),
         );
         let tree = build_tree(
@@ -1600,6 +1779,7 @@ mod tests {
             TreeOptions {
                 max_depth: 1,
                 limit: 540,
+                summarize: true,
                 sort: TreeSort::Name,
                 metric: ByteMetric::Apparent,
             },
@@ -1624,19 +1804,20 @@ mod tests {
         assert_eq!(first.path.file_name().unwrap(), "file_0000.txt");
         assert_eq!(last_shown.path.file_name().unwrap(), "file_0539.txt");
 
-        // Advance watermark by committing a new scan, then verify stale watermark propagates cleanly.
+        // Advance this root's revision by committing a new scan, then verify stale revision propagates cleanly.
         let index2 = Index::open(&db_path).unwrap();
         std::fs::write(root.join("file_9999.txt"), b"y").unwrap();
         let update2 = index2.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index2.commit(&[update2]).unwrap();
 
         let mut stale_source =
-            ClientTreeSource::new(&client, &runtime, root.clone(), old_watermark, indexed_root);
+            ClientTreeSource::new(&client, &runtime, root.clone(), old_revision, indexed_root);
         let err = build_tree(
             &mut stale_source,
             TreeOptions {
                 max_depth: 1,
                 limit: 10,
+                summarize: true,
                 sort: TreeSort::Name,
                 metric: ByteMetric::Apparent,
             },
@@ -1672,6 +1853,7 @@ mod tests {
             TreeOptions {
                 max_depth: 3,
                 limit: 12,
+                summarize: true,
                 sort: TreeSort::Size,
                 metric: ByteMetric::Apparent,
             },
@@ -1852,12 +2034,13 @@ mod tests {
         )
         .unwrap();
 
-        // Case 1: max_depth=2, limit=5 exercises frontier eviction, max-depth
-        // non-expansion, and remaining==0 non-expansion.
+        // Case 1: max_depth=2, limit=5, summarize=true exercises frontier eviction,
+        // max-depth child_count queries, and remaining==0 child_count queries.
         let mut source = TrackingSource::new(&snapshot);
         let options = TreeOptions {
             max_depth: 2,
             limit: 5,
+            summarize: true,
             sort: TreeSort::Size,
             metric: ByteMetric::Allocated,
         };
@@ -1874,12 +2057,12 @@ mod tests {
         );
         assert!(
             source.active_dirs.is_empty(),
-            "all non-expanded directory candidates must be discarded: {:?}",
+            "all non-expanded directory candidates must be consumed or discarded: {:?}",
             source.active_dirs
         );
         assert!(
             !source.discarded_dirs.is_empty(),
-            "expected evicted and max-depth directories to be discarded"
+            "expected evicted frontier directories to be discarded"
         );
         assert!(
             source.max_active_before_expand <= options.limit,
@@ -1888,38 +2071,62 @@ mod tests {
             options.limit
         );
 
-        // Case 2: max_depth=1 exercises every selected child sitting at max_depth.
+        // Case 2: max_depth=1, summarize=true exercises every selected child sitting at max_depth.
         let mut depth1_source = TrackingSource::new(&snapshot);
         build_tree(
             &mut depth1_source,
             TreeOptions {
                 max_depth: 1,
                 limit: 4,
+                summarize: true,
                 sort: TreeSort::Size,
                 metric: ByteMetric::Allocated,
             },
         )
         .unwrap();
         assert!(depth1_source.active_dirs.is_empty());
-        assert_eq!(depth1_source.expanded_dirs, vec![EntryId(1)]);
-        assert_eq!(depth1_source.discarded_dirs.len(), 4);
+        // Root (expanded) + 4 selected depth-1 dirs (queried via child_count -> children(..., 0))
+        assert_eq!(depth1_source.expanded_dirs.len(), 5);
 
-        // Case 3: max_depth=0 and limit=0 discard root cleanly without expanding.
+        // Case 3: max_depth=0 and summarize=true+limit=0 query root child_count cleanly.
         for (max_depth, limit) in [(0, 5), (3, 0)] {
             let mut zero_source = TrackingSource::new(&snapshot);
-            build_tree(
+            let zero_tree = build_tree(
                 &mut zero_source,
                 TreeOptions {
                     max_depth,
                     limit,
+                    summarize: true,
                     sort: TreeSort::Size,
                     metric: ByteMetric::Allocated,
                 },
             )
             .unwrap();
             assert!(zero_source.active_dirs.is_empty());
-            assert!(zero_source.expanded_dirs.is_empty());
-            assert_eq!(zero_source.discarded_dirs, vec![EntryId(1)]);
+            assert_eq!(zero_source.expanded_dirs, vec![EntryId(1)]);
+            assert!(matches!(
+                zero_tree.lines[0].kind,
+                TreeLineKind::Entry {
+                    expanded: false,
+                    child_count: Some(6),
+                    ..
+                }
+            ));
         }
+
+        // Case 4: summarize=false consumes every directory at depth <= max_depth cleanly.
+        let mut full_source = TrackingSource::new(&snapshot);
+        build_tree(
+            &mut full_source,
+            TreeOptions {
+                max_depth: 2,
+                limit: 1,
+                summarize: false,
+                sort: TreeSort::SizeAscending,
+                metric: ByteMetric::Allocated,
+            },
+        )
+        .unwrap();
+        assert!(full_source.active_dirs.is_empty());
     }
 }

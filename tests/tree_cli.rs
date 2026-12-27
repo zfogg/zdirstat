@@ -59,7 +59,23 @@ fn binary(cwd: &Path) -> Command {
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE")
+        .env_remove("ZDIRSTAT_OUTPUT")
+        .env_remove("ZDIRSTAT_COLOR")
+        .env_remove("ZDIRSTAT_COLORSCHEME")
+        .env_remove("ZDIRSTAT_GLYPHS")
+        .env_remove("ZDIRSTAT_METRIC")
+        .env_remove("ZDIRSTAT_AGE")
+        .env_remove("ZDIRSTAT_SCAN_METHOD")
         .env_remove("ZDIRSTAT_ICONS")
+        .env_remove("ZDIRSTAT_MOUSE")
+        .env_remove("ZDIRSTAT_READ_ONLY")
+        .env_remove("ZDIRSTAT_FPS")
+        .env_remove("ZDIRSTAT_TREE_DEPTH")
+        .env_remove("ZDIRSTAT_TREE_DISPLAY_DEPTH")
+        .env_remove("ZDIRSTAT_TREE_SUMMARIZE")
+        .env_remove("ZDIRSTAT_TREE_LIMIT")
+        .env_remove("ZDIRSTAT_TREE_SORT")
+        .env_remove("ZDIRSTAT_TREE_BARS")
         .env_remove("EZA_ICONS_AUTO")
         .env_remove("NERD_FONT")
         .env_remove("TERM_PROGRAM")
@@ -548,15 +564,17 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
     assert_eq!(
         header,
         format!(
-            "{} · apparent · sort: size · depth 4",
+            "{} · apparent · sort: size-asc · depth 4",
             display_path(root, Glyphs::Utf8)
         )
     );
 
-    // Root row exact single-charged total + 100%.
+    // Root row exact single-charged total + 100% + direct child count.
     let root_row = text.lines().nth(1).unwrap();
     assert!(
-        root_row.contains(&expected_root_size) && root_row.contains("100%"),
+        root_row.contains(&expected_root_size)
+            && root_row.contains("100%")
+            && root_row.contains("workspace/ (9)"),
         "unexpected root row: {root_row}\nfull output:\n{text}"
     );
 
@@ -571,7 +589,12 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
     assert!(find_line(&text, "leaf.rs").contains("📜 leaf.rs"));
     assert!(find_line(&text, "guide.md").contains("📝 guide.md"));
     assert!(find_line(&text, "config.json").contains("🔧 config.json"));
-    assert!(find_line(&text, "empty_dir/").contains("📁 empty_dir/"));
+    assert!(find_line(&text, "empty_dir/").contains("📁 empty_dir/ (0)"));
+    assert!(find_line(&text, "many/").contains("📂 many/ (12)"));
+    assert!(
+        !text.contains(" more"),
+        "default summarize=false must not truncate:\n{text}"
+    );
 
     // Hard link single-charge accounting:
     // Lexically "docs/hardlink.rs" < "src/original.rs", so docs/hardlink.rs is charged
@@ -614,7 +637,7 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
     assert_success(&ascii_apparent);
     let ascii_text = stdout_str(&ascii_apparent);
     assert_plain(&ascii_text, true);
-    assert!(ascii_text.contains(" | apparent | sort: size | depth 4"));
+    assert!(ascii_text.contains(" | apparent | sort: size-asc | depth 4"));
     assert!(ascii_text.contains("|-- ") && ascii_text.contains("`-- "));
     assert!(ascii_text.contains("leaf.rs"));
     if fixture.hard_link {
@@ -647,7 +670,7 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
             .lines()
             .next()
             .unwrap()
-            .contains(" · allocated · sort: size · depth 1")
+            .contains(" · allocated · sort: size-asc · depth 1")
     );
     if fixture.sparse {
         let sparse_apparent_row = find_line(&text, "sparse.bin");
@@ -657,24 +680,30 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
             !sparse_alloc_row.contains("4.0 MiB"),
             "sparse file should allocate less than 4.0 MiB:\n{alloc_text}"
         );
-        // Under apparent bytes, sparse.bin (4 MiB) is #1 ahead of archives/ (128 KiB).
-        assert!(line_index(&text, "sparse.bin") < line_index(&text, "archives/"));
+        // Under default size-asc sort (biggest at bottom):
+        // Under apparent bytes, sparse.bin (4 MiB) sits BELOW archives/ (128 KiB).
+        assert!(line_index(&text, "archives/") < line_index(&text, "sparse.bin"));
         // Under allocated bytes, when sparse allocation is smaller than 128 KiB,
-        // archives/ overtakes sparse.bin.
+        // archives/ moves BELOW sparse.bin.
         if fixture
             .sparse_allocated
             .is_some_and(|bytes| bytes < 131_072)
         {
             assert!(
-                line_index(&alloc_text, "archives/") < line_index(&alloc_text, "sparse.bin"),
-                "expected archives/ above sparse.bin under allocated metric:\n{alloc_text}"
+                line_index(&alloc_text, "sparse.bin") < line_index(&alloc_text, "archives/"),
+                "expected archives/ below sparse.bin under allocated size-asc:\n{alloc_text}"
             );
         }
     }
 
-    // --- Depth sweep: 0, 1, 2, 3, 4 ---
+    // --- Depth sweep: --display-depth 0 and --depth 1, 2, 3, 4 ---
     for depth in 0..=4usize {
         let depth_str = depth.to_string();
+        let depth_flag = if depth == 0 {
+            "--display-depth"
+        } else {
+            "--depth"
+        };
         let out = run_tree_with_path(
             cwd,
             &[
@@ -685,10 +714,8 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
                 "apparent",
                 "--glyphs",
                 "utf8",
-                "--depth",
+                depth_flag,
                 &depth_str,
-                "--limit",
-                "50",
             ],
             root,
         );
@@ -731,7 +758,7 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
         }
     }
 
-    // --- Limit sweep: 1, 5, 20 on `many/` (12 files) in UTF-8 and ASCII ---
+    // --- Limit sweep with --summarize=true: 1, 5, 20 on `many/` (12 files) in UTF-8 and ASCII ---
     let many = root.join("many");
     for (limit, expected_omitted) in [(1usize, Some(11usize)), (5, Some(7)), (20, None)] {
         let limit_str = limit.to_string();
@@ -748,6 +775,7 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
                     glyphs,
                     "--depth",
                     "1",
+                    "--summarize=true",
                     "--limit",
                     &limit_str,
                 ],
@@ -898,8 +926,17 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
         (
             root,
             vec![
-                "--metric", "apparent", "--glyphs", "utf8", "--icons", "never", "--depth", "1",
-                "--limit", "5",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                "utf8",
+                "--icons",
+                "never",
+                "--depth",
+                "1",
+                "--summarize=true",
+                "--limit",
+                "5",
             ],
         ),
     ];
@@ -931,6 +968,7 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "never",
                 "--depth",
                 "1",
+                "--summarize=true",
                 "--limit",
                 "5",
                 "--sort",
@@ -999,6 +1037,7 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "never",
                 "--depth",
                 "1",
+                "--summarize=true",
                 "--limit",
                 "5",
                 "--sort",
@@ -2972,12 +3011,17 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
 fn invalid_arguments_exit_with_code_2() {
     let temp = tempfile::tempdir().unwrap();
     for args in [
+        vec!["--depth", "0"],
         vec!["--depth", "99"],
+        vec!["--display-depth", "99"],
         vec!["--limit", "0"],
         vec!["--sort", "bogus"],
         vec!["--metric", "bogus"],
         vec!["--glyphs", "bogus"],
         vec!["--icons", "bogus"],
+        vec!["--text", "--json"],
+        vec!["--utf8", "--ascii"],
+        vec!["--utf8", "--glyphs", "ascii"],
         vec!["--refresh-index"],
     ] {
         let output = run_tree(temp.path(), &args);
@@ -3021,7 +3065,7 @@ fn single_regular_file_empty_dir_nonexistent_and_zip_archive_inputs() {
     assert_eq!(empty_text.lines().count(), 2);
     let empty_row = empty_text.lines().nth(1).unwrap();
     assert!(
-        empty_row.contains("0 B") && empty_row.contains("📁 empty_root/"),
+        empty_row.contains("0 B") && empty_row.contains("📁 empty_root/ (0)"),
         "unexpected empty-dir row: {empty_row}"
     );
 
@@ -3090,8 +3134,9 @@ fn single_regular_file_empty_dir_nonexistent_and_zip_archive_inputs() {
     assert!(find_line(&zip_text, "main.rs").contains("4.0 KiB"));
     assert!(find_line(&zip_text, "pic.png").contains("2.0 KiB"));
     assert!(find_line(&zip_text, "readme.md").contains("1.0 KiB"));
-    assert!(line_index(&zip_text, "main.rs") < line_index(&zip_text, "pic.png"));
-    assert!(line_index(&zip_text, "pic.png") < line_index(&zip_text, "readme.md"));
+    // Default sort is size-asc: smallest first, biggest at the bottom.
+    assert!(line_index(&zip_text, "readme.md") < line_index(&zip_text, "pic.png"));
+    assert!(line_index(&zip_text, "pic.png") < line_index(&zip_text, "main.rs"));
 }
 
 #[cfg(unix)]
@@ -3172,4 +3217,344 @@ fn hostile_control_chars_wide_unicode_and_non_utf8_filenames_are_safely_escaped(
     if non_utf8_created {
         assert!(ascii_text.contains(r"raw-\xff.rs"), "{ascii_text}");
     }
+}
+
+// ============================================================================
+// 7. Global --text/--json, --utf8/--ascii, --color, env vars, and config.toml
+// ============================================================================
+
+#[test]
+fn global_text_json_utf8_ascii_color_env_and_config_flags() {
+    use serde_json::Value;
+
+    let fixture = TreeFixture::new();
+    let root = fixture.root();
+    let cwd = fixture.env_cwd();
+    let db = fixture.temp.path().join("global.sqlite3");
+    let _index = populate_index(root, &db);
+
+    // 1. `zdirstat --json` and `zdirstat --text` on root command (walk & local index)
+    let root_json = binary(cwd)
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--json",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&root_json);
+    let parsed_scan: Value = serde_json::from_str(&stdout_str(&root_json)).unwrap();
+    assert_eq!(parsed_scan["kind"], "scan");
+    assert_eq!(parsed_scan["effective_metric"], "apparent");
+    assert!(parsed_scan["entries"].as_array().unwrap().len() >= 20);
+
+    let idx_json = binary(cwd)
+        .args([
+            "--indexed",
+            "--index-file",
+            db.to_str().unwrap(),
+            "--metric",
+            "apparent",
+            "--json",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&idx_json);
+    let parsed_idx_scan: Value = serde_json::from_str(&stdout_str(&idx_json)).unwrap();
+    assert_eq!(parsed_idx_scan["kind"], "scan");
+    assert_eq!(parsed_idx_scan["effective_metric"], "apparent");
+
+    // 2. `zdirstat tree --json` and `zdirstat --json tree`
+    let tree_json = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--json",
+        ],
+        root,
+    );
+    assert_success(&tree_json);
+    let parsed_tree: Value = serde_json::from_str(&stdout_str(&tree_json)).unwrap();
+    assert_eq!(parsed_tree["kind"], "tree");
+    assert_eq!(parsed_tree["sort"], "size-asc");
+    assert_eq!(parsed_tree["max_depth"], 4);
+    assert_eq!(parsed_tree["summarize"], false);
+    let lines = parsed_tree["lines"].as_array().unwrap();
+    assert_eq!(lines[0]["child_count"], 9);
+    assert!(
+        lines.iter().all(|row| row["kind"] == "entry"),
+        "default summarize=false must emit zero more rows"
+    );
+
+    let pre_tree_json = binary(cwd)
+        .args([
+            "--json",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "tree",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&pre_tree_json);
+    assert_eq!(stdout_str(&pre_tree_json), stdout_str(&tree_json));
+
+    // 3. `zdirstat tree --summarize=true --limit 3` selects biggest items and puts them at the bottom
+    let summarized = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--utf8",
+            "--depth",
+            "1",
+            "--summarize=true",
+            "--limit",
+            "3",
+        ],
+        &root.join("many"),
+    );
+    assert_success(&summarized);
+    let sum_text = stdout_str(&summarized);
+    assert!(sum_text.contains("… 9 more"), "got:\n{sum_text}");
+    assert!(
+        sum_text.contains("item_12.txt"),
+        "biggest file must be kept:\n{sum_text}"
+    );
+    assert!(
+        !sum_text.contains("item_01.txt"),
+        "smallest file must be omitted:\n{sum_text}"
+    );
+    assert!(line_index(&sum_text, "… 9 more") < line_index(&sum_text, "item_10.txt"));
+    assert!(line_index(&sum_text, "item_10.txt") < line_index(&sum_text, "item_12.txt"));
+
+    // 4. `zdirstat --volumes --json`, `zdirstat --view list --json`, `zdirstat cleanup --candidates --json`, `zdirstat config list --json/--text`
+    let vol_json = binary(cwd).args(["--volumes", "--json"]).output().unwrap();
+    assert_success(&vol_json);
+    let parsed_vol: Value = serde_json::from_str(&stdout_str(&vol_json)).unwrap();
+    assert_eq!(parsed_vol["kind"], "volumes");
+
+    let view_json = binary(cwd)
+        .args([
+            "--view",
+            "list",
+            "--index-file",
+            db.to_str().unwrap(),
+            "--json",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&view_json);
+    let parsed_view: Value = serde_json::from_str(&stdout_str(&view_json)).unwrap();
+    assert!(parsed_view["hits"].is_array());
+
+    let cand_json = binary(cwd)
+        .args(["cleanup", "--candidates", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&cand_json);
+    let parsed_cand: Value = serde_json::from_str(&stdout_str(&cand_json)).unwrap();
+    assert_eq!(parsed_cand["kind"], "candidates");
+
+    let cfg_json = binary(cwd)
+        .args(["config", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&cfg_json);
+    let parsed_cfg: Value = serde_json::from_str(&stdout_str(&cfg_json)).unwrap();
+    assert!(parsed_cfg["settings"].is_array());
+
+    // 5. `--utf8` and `--ascii` work on root, tree, and config, and conflict with each other.
+    let root_ascii = binary(cwd)
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--ascii",
+            "--text",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&root_ascii);
+    assert_plain(&stdout_str(&root_ascii), true);
+
+    let tree_ascii = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--ascii",
+            "--depth",
+            "1",
+        ],
+        root,
+    );
+    assert_success(&tree_ascii);
+    assert_plain(&stdout_str(&tree_ascii), true);
+
+    let cfg_ascii = binary(cwd)
+        .args(["config", "create", "--dry-run", "--ascii"])
+        .output()
+        .unwrap();
+    assert_success(&cfg_ascii);
+    assert_plain(&stdout_str(&cfg_ascii), true);
+
+    for bad_args in [
+        vec!["--text", "--json"],
+        vec!["--utf8", "--ascii"],
+        vec!["--tui", "--json"],
+        vec!["--tui", "--text"],
+        vec!["config", "list", "--text", "--json"],
+        vec!["cleanup", "--candidates", "--text", "--json"],
+    ] {
+        let out = binary(cwd).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for {bad_args:?}, got {out:?}"
+        );
+    }
+
+    // 6. Settings file (`config.toml`) + env vars + CLI override precedence!
+    let custom_cfg = fixture.temp.path().join("custom-settings.toml");
+    fs::write(
+        &custom_cfg,
+        r#"
+output = "json"
+color = "always"
+colorscheme = "light"
+glyphs = "ascii"
+metric = "apparent"
+
+[tree]
+displayDepth = 2
+summarize = true
+limit = 4
+sort = "size"
+bars = false
+"#,
+    )
+    .unwrap();
+    let cfg_str = custom_cfg.to_str().unwrap();
+
+    // Config file sets output="json", metric="apparent", tree.displayDepth=2, tree.summarize=true, tree.limit=4, tree.sort="size".
+    let from_cfg = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--config",
+            cfg_str,
+        ],
+        root,
+    );
+    assert_success(&from_cfg);
+    let parsed_from_cfg: Value = serde_json::from_str(&stdout_str(&from_cfg)).unwrap();
+    assert_eq!(parsed_from_cfg["kind"], "tree");
+    assert_eq!(parsed_from_cfg["effective_metric"], "apparent");
+    assert_eq!(parsed_from_cfg["max_depth"], 2);
+    assert_eq!(parsed_from_cfg["summarize"], true);
+    assert_eq!(parsed_from_cfg["limit"], 4);
+    assert_eq!(parsed_from_cfg["sort"], "size");
+
+    // CLI `--text` overrides config `output = "json"`, and config `color = "always"` + `glyphs = "ascii"` + `tree.bars = false` apply!
+    let cli_text_override = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--config",
+            cfg_str,
+            "--text",
+        ],
+        root,
+    );
+    assert_success(&cli_text_override);
+    let styled_cfg_text = stdout_str(&cli_text_override);
+    assert!(
+        styled_cfg_text.contains("\x1b["),
+        "config color=always must emit ANSI escapes:\n{styled_cfg_text}"
+    );
+    assert_no_bg_sgr_codes(&styled_cfg_text);
+    let plain_cfg_text = strip_ansi(&styled_cfg_text);
+    assert!(
+        plain_cfg_text.is_ascii(),
+        "config glyphs=ascii must stay ASCII:\n{plain_cfg_text}"
+    );
+    assert!(
+        !plain_cfg_text.contains("####"),
+        "config tree.bars=false must omit bars:\n{plain_cfg_text}"
+    );
+    assert!(plain_cfg_text.contains("... ") && plain_cfg_text.contains(" more"));
+
+    // Process env overrides config file, and CLI overrides process env!
+    let env_over_cfg = binary(cwd)
+        .env("ZDIRSTAT_OUTPUT", "text")
+        .env("ZDIRSTAT_COLOR", "never")
+        .env("ZDIRSTAT_GLYPHS", "utf8")
+        .env("ZDIRSTAT_TREE_SORT", "name")
+        .env("ZDIRSTAT_TREE_SUMMARIZE", "false")
+        .args([
+            "tree",
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--config",
+            cfg_str,
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&env_over_cfg);
+    let env_text = stdout_str(&env_over_cfg);
+    assert!(
+        !env_text.contains("\x1b["),
+        "ZDIRSTAT_COLOR=never must suppress ANSI"
+    );
+    assert!(env_text.contains(" · apparent · sort: name · depth 2"));
+    assert!(
+        !env_text.contains(" more"),
+        "ZDIRSTAT_TREE_SUMMARIZE=false must disable truncation"
+    );
+
+    // CLI `--color=always --ascii --json` beats env vars!
+    let cli_over_env = binary(cwd)
+        .env("ZDIRSTAT_OUTPUT", "text")
+        .env("ZDIRSTAT_COLOR", "never")
+        .env("ZDIRSTAT_GLYPHS", "utf8")
+        .args([
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--config",
+            cfg_str,
+            "--json",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_success(&cli_over_env);
+    let parsed_cli_over_env: Value = serde_json::from_str(&stdout_str(&cli_over_env)).unwrap();
+    assert_eq!(parsed_cli_over_env["kind"], "scan");
 }

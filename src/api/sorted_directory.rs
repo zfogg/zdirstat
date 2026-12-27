@@ -40,6 +40,42 @@ pub struct SortedDirectoryRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootSortedDirectoryRequest {
+    #[serde(with = "super::codec::path")]
+    pub root: PathBuf,
+    pub directory: EntryId,
+    pub revision: Revision,
+    pub sort: DirectorySort,
+    pub metric: ByteMetric,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    /// Start with the last page when no cursor is provided.
+    #[serde(default)]
+    pub last: bool,
+    pub limit: u32,
+}
+
+impl RootSortedDirectoryRequest {
+    pub(crate) fn into_sorted_directory_request(
+        self,
+        root: PathBuf,
+        watermark: Revision,
+    ) -> SortedDirectoryRequest {
+        SortedDirectoryRequest {
+            root,
+            directory: self.directory,
+            watermark,
+            sort: self.sort,
+            metric: self.metric,
+            after: self.after,
+            before: self.before,
+            last: self.last,
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortedDirectoryPage {
     pub watermark: Revision,
     pub directory: IndexedEntry,

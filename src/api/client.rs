@@ -487,6 +487,155 @@ impl Client {
         }))
     }
 
+    /// Resolve a committed indexed directory pinned to its root's committed
+    /// revision rather than the global watermark.
+    pub async fn existing_root_directory(
+        &self,
+        requested: &Path,
+        canonical: &Path,
+        require_existing: bool,
+        include_root: bool,
+    ) -> Result<Option<super::RootDirectory>, Error> {
+        for attempt in 0..3 {
+            match self
+                .existing_root_directory_once(requested, canonical, require_existing, include_root)
+                .await
+            {
+                Err(error) if error.watermark_changed() && attempt < 2 => continue,
+                result => return result,
+            }
+        }
+        unreachable!("the final attempt returns its result")
+    }
+
+    async fn existing_root_directory_once(
+        &self,
+        requested: &Path,
+        canonical: &Path,
+        require_existing: bool,
+        include_root: bool,
+    ) -> Result<Option<super::RootDirectory>, Error> {
+        let status = self.status().await?;
+        let selected = status
+            .roots
+            .iter()
+            .filter(|root| {
+                [requested, canonical]
+                    .into_iter()
+                    .any(|path| path.starts_with(&root.root))
+            })
+            .max_by_key(|root| root.root.components().count());
+        let Some(source) = selected else {
+            return if require_existing {
+                Err(protocol(format!(
+                    "{} is outside the service's indexed roots",
+                    requested.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        };
+        if source.revision == Revision(0) {
+            return if require_existing {
+                Err(protocol(format!(
+                    "no committed index exists yet for {}",
+                    source.root.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        }
+        if !include_root && (requested == source.root || canonical == source.root) {
+            return Ok(None);
+        }
+        let root_result = self
+            .root_query(&super::RootQueryRequest {
+                root: source.root.clone(),
+                revision: source.revision,
+                query: super::Query::ByPath {
+                    path: source.root.clone(),
+                },
+            })
+            .await?;
+        if root_result.watermark < source.revision {
+            return Err(Error::Response {
+                status: 409,
+                code: "watermark_changed".to_owned(),
+                message: format!(
+                    "root query watermark {} precedes pinned root revision {}",
+                    root_result.watermark.0, source.revision.0
+                ),
+            });
+        }
+        let Some(root_entry) = root_result
+            .entries
+            .into_iter()
+            .next()
+            .map(|row| row.entry)
+            .filter(|entry| {
+                entry.kind == crate::snapshot::EntryKind::Directory
+                    && entry.parent.is_none()
+                    && entry.path == source.root
+            })
+        else {
+            return Err(protocol(format!(
+                "indexed root {} was not found",
+                source.root.display()
+            )));
+        };
+
+        let directory = if requested == source.root || canonical == source.root {
+            root_entry.clone()
+        } else {
+            let mut found = None;
+            for path in [requested, canonical] {
+                if path.starts_with(&source.root) {
+                    let result = self
+                        .root_query(&super::RootQueryRequest {
+                            root: source.root.clone(),
+                            revision: source.revision,
+                            query: super::Query::ByPath {
+                                path: path.to_path_buf(),
+                            },
+                        })
+                        .await?;
+                    if result.watermark < source.revision {
+                        return Err(Error::Response {
+                            status: 409,
+                            code: "watermark_changed".to_owned(),
+                            message: format!(
+                                "root query watermark {} precedes pinned root revision {}",
+                                result.watermark.0, source.revision.0
+                            ),
+                        });
+                    }
+                    if let Some(entry) = result
+                        .entries
+                        .into_iter()
+                        .next()
+                        .map(|row| row.entry)
+                        .filter(|entry| entry.kind == crate::snapshot::EntryKind::Directory)
+                    {
+                        found = Some(entry);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                protocol(format!(
+                    "indexed directory {} was not found",
+                    requested.display()
+                ))
+            })?
+        };
+
+        Ok(Some(super::RootDirectory {
+            source: root_entry,
+            directory,
+            revision: source.revision,
+        }))
+    }
+
     /// Find the most specific configured walk root containing a requested
     /// directory, retaining the service's native path spelling.
     pub async fn configured_refresh_scope(
@@ -1188,6 +1337,13 @@ impl Client {
         request: &super::SortedDirectoryRequest,
     ) -> Result<super::SortedDirectoryPage, Error> {
         self.post("/v1/sorted-directory", request, false).await
+    }
+
+    pub async fn root_sorted_directory(
+        &self,
+        request: &super::RootSortedDirectoryRequest,
+    ) -> Result<super::SortedDirectoryPage, Error> {
+        self.post("/v1/root-sorted-directory", request, false).await
     }
 
     pub async fn candidate_session_start(

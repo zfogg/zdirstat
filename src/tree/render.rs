@@ -192,6 +192,7 @@ where
                 entry,
                 display_path: entry_display_path,
                 expanded,
+                child_count,
             } => {
                 let bytes = entry.subtree_bytes.get(tree.effective_metric);
                 let size_text = formatted_size.as_deref().unwrap_or("");
@@ -247,6 +248,16 @@ where
                     plain
                 };
                 spans.push(Span::new(name_style, name));
+
+                if entry.kind == EntryKind::Directory
+                    && let Some(count) = child_count
+                {
+                    spans.push(Span::new(plain, " ".to_owned()));
+                    spans.push(Span::new(
+                        icon_style(IconColor::Purple),
+                        format!("({count})"),
+                    ));
+                }
 
                 if is_hardlink_alias(entry, tree.effective_metric) {
                     spans.push(Span::new(muted_style, " (hardlink)".to_owned()));
@@ -846,6 +857,7 @@ mod tests {
             sort: TreeSort::Size,
             max_depth: 3,
             limit: 20,
+            summarize: true,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -855,6 +867,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("/tmp/project"),
                         expanded: true,
+                        child_count: Some(3),
                     },
                 },
                 TreeLine {
@@ -865,6 +878,7 @@ mod tests {
                         entry: src_dir,
                         display_path: PathBuf::from("/tmp/project/src"),
                         expanded: true,
+                        child_count: Some(6),
                     },
                 },
                 TreeLine {
@@ -875,6 +889,7 @@ mod tests {
                         entry: main_rs,
                         display_path: PathBuf::from("/tmp/project/src/main.rs"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -885,6 +900,7 @@ mod tests {
                         entry: collapsed_dir,
                         display_path: PathBuf::from("/tmp/project/src/nested"),
                         expanded: false,
+                        child_count: Some(0),
                     },
                 },
                 TreeLine {
@@ -901,6 +917,7 @@ mod tests {
                         entry: readme,
                         display_path: PathBuf::from("/tmp/project/README.md"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -911,6 +928,7 @@ mod tests {
                         entry: link,
                         display_path: PathBuf::from("/tmp/project/latest"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -932,13 +950,16 @@ mod tests {
             )
         );
         // 1000 B (6 cols), 100%, 12-char bar
-        assert_eq!(lines[1], "1000 B  100%  ████████████  📂 project/");
+        assert_eq!(lines[1], "1000 B  100%  ████████████  📂 project/ (3)");
         // 800 B -> 80% -> 76.8 -> 77 eighths = 9 full + 5/8 (▋) + 2 empty
-        assert_eq!(lines[2], " 800 B   80%  █████████▋░░  ├── 📂 src/");
+        assert_eq!(lines[2], " 800 B   80%  █████████▋░░  ├── 📂 src/ (6)");
         // 600 B -> 60% -> 57.6 -> 58 eighths = 7 full + 2/8 (▎) + 4 empty
         assert_eq!(lines[3], " 600 B   60%  ███████▎░░░░  │   ├── 📜 main.rs");
         // Collapsed dir gets 📁
-        assert_eq!(lines[4], " 200 B   20%  ██▍░░░░░░░░░  │   ├── 📁 nested/");
+        assert_eq!(
+            lines[4],
+            " 200 B   20%  ██▍░░░░░░░░░  │   ├── 📁 nested/ (0)"
+        );
         // More row aligns connector directly beneath ├── / │   ├──
         // Prefix width = 6 + 2 + 4 + 2 + 12 + 2 = 28 spaces
         assert_eq!(lines[5], "                            │   └── … 4 more");
@@ -969,10 +990,10 @@ mod tests {
                 display_path(&tree.root_display_path, Glyphs::Ascii)
             )
         );
-        assert_eq!(lines[1], "1000 B  100%  ############  project/");
-        assert_eq!(lines[2], " 800 B   80%  ##########--  |-- src/");
+        assert_eq!(lines[1], "1000 B  100%  ############  project/ (3)");
+        assert_eq!(lines[2], " 800 B   80%  ##########--  |-- src/ (6)");
         assert_eq!(lines[3], " 600 B   60%  #######-----  |   |-- main.rs");
-        assert_eq!(lines[4], " 200 B   20%  ##----------  |   |-- nested/");
+        assert_eq!(lines[4], " 200 B   20%  ##----------  |   |-- nested/ (0)");
         assert_eq!(lines[5], "                            |   `-- ... 4 more");
         assert_eq!(lines[6], " 199 B   20%  ##----------  |-- README.md");
         assert_eq!(lines[7], "   1 B   <1%  ------------  `-- latest@");
@@ -988,9 +1009,9 @@ mod tests {
         );
         assert!(always_out.is_ascii());
         let always_lines: Vec<&str> = always_out.lines().collect();
-        assert!(always_lines[1].ends_with("[D] project/"));
+        assert!(always_lines[1].ends_with("[D] project/ (3)"));
         assert!(always_lines[3].ends_with("[C] main.rs"));
-        assert!(always_lines[4].ends_with("[D] nested/"));
+        assert!(always_lines[4].ends_with("[D] nested/ (0)"));
         assert!(always_lines[6].ends_with("[T] README.md"));
         assert!(always_lines[7].ends_with("[L] latest"));
         assert!(!always_lines[7].ends_with('@'));
@@ -1031,7 +1052,7 @@ mod tests {
             },
         );
         let never_lines: Vec<&str> = never_utf8.lines().collect();
-        assert!(never_lines[1].ends_with("  project/"));
+        assert!(never_lines[1].ends_with("  project/ (3)"));
         assert!(!never_lines[1].contains('📂'));
         assert!(never_lines[7].ends_with("└── latest@"));
     }
@@ -1111,6 +1132,7 @@ mod tests {
             sort: TreeSort::ModifiedAscending,
             max_depth: 2,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -1120,6 +1142,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("seed"),
                         expanded: true,
+                        child_count: Some(4),
                     },
                 },
                 TreeLine {
@@ -1130,6 +1153,7 @@ mod tests {
                         entry: docs,
                         display_path: PathBuf::from("seed/docs"),
                         expanded: false,
+                        child_count: Some(2),
                     },
                 },
                 TreeLine {
@@ -1140,6 +1164,7 @@ mod tests {
                         entry: archive,
                         display_path: PathBuf::from("seed/archive.tar.gz"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -1150,6 +1175,7 @@ mod tests {
                         entry: alias,
                         display_path: PathBuf::from("seed/alias.txt"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -1160,6 +1186,7 @@ mod tests {
                         entry: unknown,
                         display_path: PathBuf::from("seed/unknown.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -1171,8 +1198,11 @@ mod tests {
             lines[0],
             "seed · apparent (allocated unavailable) · sort: modified-asc · depth 2 · partial coverage · stale"
         );
-        assert_eq!(lines[1], "80 B partial  100%  ████████████  📂 seed/");
-        assert_eq!(lines[2], "        48 B   60%  ███████▎░░░░  ├── 📁 docs/");
+        assert_eq!(lines[1], "80 B partial  100%  ████████████  📂 seed/ (4)");
+        assert_eq!(
+            lines[2],
+            "        48 B   60%  ███████▎░░░░  ├── 📁 docs/ (2)"
+        );
         assert_eq!(
             lines[3],
             "        32 B   40%  ████▊░░░░░░░  ├── 📦 archive.tar.gz"
@@ -1225,6 +1255,7 @@ mod tests {
             sort: TreeSort::Name,
             max_depth: 1,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -1234,6 +1265,7 @@ mod tests {
                         entry: zero_root,
                         display_path: PathBuf::from("empty"),
                         expanded: true,
+                        child_count: Some(2),
                     },
                 },
                 TreeLine {
@@ -1244,6 +1276,7 @@ mod tests {
                         entry: zero_file,
                         display_path: PathBuf::from("empty/a"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -1254,13 +1287,14 @@ mod tests {
                         entry: unk_file,
                         display_path: PathBuf::from("empty/b"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
         };
         let zero_out = render_tree(&zero_tree, RenderOptions::default());
         let zlines: Vec<&str> = zero_out.lines().collect();
-        assert_eq!(zlines[1], "        0 B     -  ░░░░░░░░░░░░  📂 empty/");
+        assert_eq!(zlines[1], "        0 B     -  ░░░░░░░░░░░░  📂 empty/ (2)");
         assert_eq!(zlines[2], "        0 B     -  ░░░░░░░░░░░░  ├── 📄 a");
         assert_eq!(zlines[3], "unavailable     ?                └── 📄 b");
     }
@@ -1291,6 +1325,7 @@ mod tests {
             sort: TreeSort::Size,
             max_depth: 1,
             limit: 10,
+            summarize: true,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -1300,6 +1335,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("/tmp/project"),
                         expanded: true,
+                        child_count: Some(4),
                     },
                 },
                 TreeLine {
@@ -1312,6 +1348,7 @@ mod tests {
                             "/tmp/project/super_duper_extraordinarily_long_filename_for_testing_clipping.rs",
                         ),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -1333,7 +1370,7 @@ mod tests {
             },
         );
         let l40: Vec<&str> = w40.lines().collect();
-        assert_eq!(l40[1], "1000 B  📂 project/");
+        assert_eq!(l40[1], "1000 B  📂 project/ (4)");
         // Piped preserves full filename without truncation
         assert!(
             l40[2].ends_with("super_duper_extraordinarily_long_filename_for_testing_clipping.rs")
@@ -1349,7 +1386,7 @@ mod tests {
             },
         );
         let l55: Vec<&str> = w55.lines().collect();
-        assert_eq!(l55[1], "1000 B  100%  📂 project/");
+        assert_eq!(l55[1], "1000 B  100%  📂 project/ (4)");
         assert_eq!(l55[3], "              └── … 3 more");
 
         // width = 70: 8-col bar
@@ -1362,7 +1399,7 @@ mod tests {
         );
         assert_eq!(
             w70.lines().nth(1).unwrap(),
-            "1000 B  100%  ████████  📂 project/"
+            "1000 B  100%  ████████  📂 project/ (4)"
         );
 
         // width = 90: 12-col bar
@@ -1375,7 +1412,7 @@ mod tests {
         );
         assert_eq!(
             w90.lines().nth(1).unwrap(),
-            "1000 B  100%  ████████████  📂 project/"
+            "1000 B  100%  ████████████  📂 project/ (4)"
         );
 
         // width = 120: 16-col bar
@@ -1388,7 +1425,7 @@ mod tests {
         );
         assert_eq!(
             w120.lines().nth(1).unwrap(),
-            "1000 B  100%  ████████████████  📂 project/"
+            "1000 B  100%  ████████████████  📂 project/ (4)"
         );
 
         // bars: false omits bar even at width 120
@@ -1400,7 +1437,10 @@ mod tests {
                 ..RenderOptions::default()
             },
         );
-        assert_eq!(no_bars.lines().nth(1).unwrap(), "1000 B  100%  📂 project/");
+        assert_eq!(
+            no_bars.lines().nth(1).unwrap(),
+            "1000 B  100%  📂 project/ (4)"
+        );
 
         // TTY clipping enforces plain display width <= width - 1 in UTF-8 and ASCII
         for glyphs in [Glyphs::Utf8, Glyphs::Ascii] {
@@ -1536,6 +1576,7 @@ mod tests {
             sort: TreeSort::Size,
             max_depth: 1,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -1545,6 +1586,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("/"),
                         expanded: true,
+                        child_count: Some(2),
                     },
                 },
                 TreeLine {
@@ -1555,6 +1597,7 @@ mod tests {
                         entry: hostile,
                         display_path: PathBuf::from("/bad\n\x1b[31m\u{202e}evil.txt"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -1565,6 +1608,7 @@ mod tests {
                         entry: wide,
                         display_path: PathBuf::from("/界界界界界界界界界界界界界界.rs"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -1581,7 +1625,7 @@ mod tests {
         assert!(!utf8.contains('\x1b'));
         let lines: Vec<&str> = utf8.lines().collect();
         // Root path does not get a duplicate trailing separator
-        let expected_root = format!("📂 {}", std::path::MAIN_SEPARATOR);
+        let expected_root = format!("📂 {} (2)", std::path::MAIN_SEPARATOR);
         assert!(lines[1].ends_with(&expected_root), "got: {:?}", lines[1]);
         // Hostile filename controls are visibly escaped and never break into extra lines
         assert_eq!(lines.len(), 4);
@@ -1638,6 +1682,7 @@ mod tests {
             sort: TreeSort::Size,
             max_depth: 1,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -1647,6 +1692,7 @@ mod tests {
                         entry: root,
                         display_path: dir.path().to_path_buf(),
                         expanded: true,
+                        child_count: Some(1),
                     },
                 },
                 TreeLine {
@@ -1657,6 +1703,7 @@ mod tests {
                         entry: mystery,
                         display_path: file_path,
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -1730,6 +1777,7 @@ mod tests {
             sort: TreeSort::Size,
             max_depth: 3,
             limit: 20,
+            summarize: false,
             lines: vec![TreeLine {
                 depth: 0,
                 ancestors_continue: vec![],
@@ -1738,6 +1786,7 @@ mod tests {
                     entry: root,
                     display_path: long_root.clone(),
                     expanded: true,
+                    child_count: Some(0),
                 },
             }],
         };
@@ -1878,6 +1927,7 @@ mod tests {
                 sort: TreeSort::Size,
                 max_depth: 1,
                 limit: 10,
+                summarize: false,
                 lines: vec![
                     TreeLine {
                         depth: 0,
@@ -1887,6 +1937,7 @@ mod tests {
                             entry: root,
                             display_path: PathBuf::from("/"),
                             expanded: true,
+                            child_count: Some(1),
                         },
                     },
                     TreeLine {
@@ -1897,6 +1948,7 @@ mod tests {
                             entry: backslash_dir,
                             display_path: PathBuf::from(r"/trailing\"),
                             expanded: false,
+                            child_count: Some(0),
                         },
                     },
                 ],
@@ -1904,11 +1956,11 @@ mod tests {
             let output = render_tree(&tree, RenderOptions::default());
             let lines: Vec<&str> = output.lines().collect();
             assert_eq!(lines[0], "/ · allocated · sort: size · depth 1");
-            assert!(lines[1].ends_with("📂 /"), "got: {:?}", lines[1]);
-            assert!(!lines[1].ends_with("//"), "got: {:?}", lines[1]);
+            assert!(lines[1].ends_with("📂 / (1)"), "got: {:?}", lines[1]);
+            assert!(!lines[1].contains("//"), "got: {:?}", lines[1]);
             // Unix directory whose basename literally ends in '\' is escaped to '\\' and still gets '/'.
             assert!(
-                lines[2].ends_with(r"└── 📁 trailing\\/"),
+                lines[2].ends_with(r"└── 📁 trailing\\/ (0)"),
                 "got: {:?}",
                 lines[2]
             );
@@ -1941,6 +1993,7 @@ mod tests {
                     sort: TreeSort::Size,
                     max_depth: 1,
                     limit: 10,
+                    summarize: false,
                     lines: vec![
                         TreeLine {
                             depth: 0,
@@ -1950,6 +2003,7 @@ mod tests {
                                 entry: root,
                                 display_path: PathBuf::from(root_str),
                                 expanded: true,
+                                child_count: Some(1),
                             },
                         },
                         TreeLine {
@@ -1960,6 +2014,7 @@ mod tests {
                                 entry: child,
                                 display_path: PathBuf::from(r"C:\Users"),
                                 expanded: false,
+                                child_count: Some(0),
                             },
                         },
                     ],
@@ -1971,17 +2026,17 @@ mod tests {
                     "root_str={root_str:?}"
                 );
                 assert!(
-                    lines[1].ends_with(r"📂 C:\"),
+                    lines[1].ends_with(r"📂 C:\ (1)"),
                     "root_str={root_str:?} got: {:?}",
                     lines[1]
                 );
                 assert!(
-                    !lines[1].ends_with(r"\/"),
+                    !lines[1].contains(r"\/"),
                     "root_str={root_str:?} got: {:?}",
                     lines[1]
                 );
                 assert!(
-                    lines[2].ends_with("└── 📁 Users/"),
+                    lines[2].ends_with("└── 📁 Users/ (0)"),
                     "root_str={root_str:?} got: {:?}",
                     lines[2]
                 );
@@ -2056,6 +2111,7 @@ mod tests {
             sort: TreeSort::Name,
             max_depth: 1,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -2065,6 +2121,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("root"),
                         expanded: true,
+                        child_count: Some(3),
                     },
                 },
                 TreeLine {
@@ -2075,6 +2132,7 @@ mod tests {
                         entry: partial_alias,
                         display_path: PathBuf::from("root/partial_alias.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -2085,6 +2143,7 @@ mod tests {
                         entry: unknown_subtree,
                         display_path: PathBuf::from("root/provisional.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -2095,6 +2154,7 @@ mod tests {
                         entry: empty_partial,
                         display_path: PathBuf::from("root/empty_partial.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -2171,6 +2231,7 @@ mod tests {
             sort: TreeSort::Name,
             max_depth: 1,
             limit: 10,
+            summarize: false,
             lines: vec![
                 TreeLine {
                     depth: 0,
@@ -2180,6 +2241,7 @@ mod tests {
                         entry: root,
                         display_path: PathBuf::from("unknown_root"),
                         expanded: true,
+                        child_count: Some(3),
                     },
                 },
                 TreeLine {
@@ -2190,6 +2252,7 @@ mod tests {
                         entry: known_nonzero,
                         display_path: PathBuf::from("unknown_root/known.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -2200,6 +2263,7 @@ mod tests {
                         entry: partial_nonzero,
                         display_path: PathBuf::from("unknown_root/partial.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
                 TreeLine {
@@ -2210,6 +2274,7 @@ mod tests {
                         entry: known_zero,
                         display_path: PathBuf::from("unknown_root/empty.bin"),
                         expanded: false,
+                        child_count: None,
                     },
                 },
             ],
@@ -2219,7 +2284,7 @@ mod tests {
         let utf8_lines: Vec<&str> = utf8.lines().collect();
         assert_eq!(
             utf8_lines[1],
-            " unavailable     ?                📂 unknown_root/"
+            " unavailable     ?                📂 unknown_root/ (3)"
         );
         assert_eq!(
             utf8_lines[2],
@@ -2245,7 +2310,7 @@ mod tests {
         let ascii_lines: Vec<&str> = ascii.lines().collect();
         assert_eq!(
             ascii_lines[1],
-            " unavailable     ?                unknown_root/"
+            " unavailable     ?                unknown_root/ (3)"
         );
         assert_eq!(
             ascii_lines[2],
@@ -2328,5 +2393,42 @@ mod tests {
         });
         assert_eq!(called.get(), 1);
         assert_eq!(result, Some(("\u{f1c5}", style_fn(IconColor::Magenta))));
+    }
+
+    #[test]
+    fn directory_child_counts_use_colorscheme_purple_without_background() {
+        let tree = sample_tree();
+        for theme in [Theme::Dark, Theme::Light] {
+            let palette = TerminalPalette {
+                theme,
+                depth: ColorDepth::TrueColor,
+            };
+            let purple = palette.icon_anstyle(IconColor::Purple);
+            assert!(purple.get_fg_color().is_some());
+            assert_eq!(purple.get_bg_color(), None);
+
+            let rendered = render_tree_styled_with_icons(
+                &tree,
+                RenderOptions::default(),
+                |role| palette.anstyle(role).bg_color(None),
+                |color| palette.size_anstyle(color).bg_color(None),
+                |color| palette.icon_anstyle(color),
+            );
+            let root_line = rendered.lines().nth(1).unwrap();
+            let expected_count = format!("{purple}(3){purple:#}");
+            assert!(
+                root_line.ends_with(&expected_count),
+                "expected purple (3) on root ({theme:?}), got: {root_line:?}"
+            );
+            let nested_line = rendered.lines().nth(4).unwrap();
+            let expected_zero = format!("{purple}(0){purple:#}");
+            assert!(
+                nested_line.ends_with(&expected_zero),
+                "expected purple (0) on nested ({theme:?}), got: {nested_line:?}"
+            );
+            // Files do not receive child count parentheses.
+            let file_line = strip_ansi(rendered.lines().nth(3).unwrap());
+            assert!(file_line.ends_with("main.rs"), "got: {file_line:?}");
+        }
     }
 }

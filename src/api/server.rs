@@ -1649,6 +1649,7 @@ impl Api {
             .route("/v1/type-session/lookup", post(type_lookup))
             .route("/v1/type-session/close", post(type_session_close))
             .route("/v1/sorted-directory", post(sorted_directory))
+            .route("/v1/root-sorted-directory", post(root_sorted_directory))
             .route("/v1/scoped-search", post(scoped_search))
             .route("/v1/selection/start", post(selection_start))
             .route("/v1/selection/append", post(selection_append))
@@ -3056,6 +3057,31 @@ async fn sorted_directory(
             }
             request.root = indexed_root(&read, &request.root)?;
             super::sorted_directory::sorted_directory(&read, &request)?
+                .ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
+}
+
+async fn root_sorted_directory(
+    State(api): State<Api>,
+    request: Result<Json<super::RootSortedDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::SortedDirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+        || (request.last && (request.after.is_some() || request.before.is_some()))
+    {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            let root = indexed_root(&read, &request.root)?;
+            if request.revision == Revision(0) || read.root_revision(&root)? != request.revision {
+                return Err(Failure::Changed);
+            }
+            let inner = request.into_sorted_directory_request(root, read.watermark());
+            super::sorted_directory::sorted_directory(&read, &inner)?
                 .ok_or(Failure::MissingDirectory)
         })
         .await?,

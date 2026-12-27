@@ -5,17 +5,18 @@ use std::{
 };
 
 use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
+use serde_json::{Value, json};
 use zdirstat::{
     api::{ClientOverrides, Error as ApiError},
     candidates::{Report, Rules},
     cleanup::{CleanupMode, CleanupOutcome, CleanupSelection, FilesystemMark},
-    config::Config,
+    config::{Config, OutputFormat},
     docker::{DockerEngine, DockerKind},
     snapshot::Snapshot,
     tui::FrameError,
 };
 
-use crate::{candidate_cli, local_input};
+use crate::{candidate_cli, config_cli, local_input};
 
 pub(super) fn command() -> Command {
     let path = |name| {
@@ -74,6 +75,8 @@ pub(super) fn command() -> Command {
                 .value_name("FILE"),
         ])
         .args(candidate_cli::arguments())
+        .arg(config_cli::selector(false))
+        .arg(config_cli::trust_repo(false))
 }
 
 fn select_paths(
@@ -143,30 +146,52 @@ fn select_docker(
     docker: &DockerEngine,
     selection: &mut CleanupSelection,
     out: &mut impl Write,
-) -> Result<(), FrameError> {
+    json_output: bool,
+) -> Result<Option<Value>, FrameError> {
     let objects = options.get_many::<String>("docker-object");
     let list = options.get_flag("docker-list");
     if !list && objects.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let inventory = docker.inventory(
         options
             .get_one::<String>("docker-context")
             .map(String::as_str),
     )?;
+    let mut docker_list_json = None;
     if list {
-        writeln!(
-            out,
-            "Docker candidates in context {:?}",
-            inventory.context.name()
-        )?;
-        for object in inventory.candidates() {
-            let selector = docker_selector(object.object_ref.kind(), object.object_ref.id());
+        if json_output {
+            let items: Vec<Value> = inventory
+                .candidates()
+                .map(|object| {
+                    let selector =
+                        docker_selector(object.object_ref.kind(), object.object_ref.id());
+                    json!({
+                        "selector": selector,
+                        "disposition": format!("{:?}", object.disposition),
+                        "names": object.names,
+                        "reclaim": format!("{:?}", object.reclaim),
+                    })
+                })
+                .collect();
+            docker_list_json = Some(json!({
+                "context": inventory.context.name(),
+                "candidates": items,
+            }));
+        } else {
             writeln!(
                 out,
-                "{selector:?} | {:?} | {:?} | {:?}",
-                object.disposition, object.names, object.reclaim
+                "Docker candidates in context {:?}",
+                inventory.context.name()
             )?;
+            for object in inventory.candidates() {
+                let selector = docker_selector(object.object_ref.kind(), object.object_ref.id());
+                writeln!(
+                    out,
+                    "{selector:?} | {:?} | {:?} | {:?}",
+                    object.disposition, object.names, object.reclaim
+                )?;
+            }
         }
     }
     for selector in objects.into_iter().flatten() {
@@ -181,10 +206,18 @@ fn select_docker(
             })?;
         selection.flag_docker(object.clone());
     }
-    Ok(())
+    Ok(docker_list_json)
 }
 
-pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), FrameError> {
+pub(super) fn run(
+    options: &ArgMatches,
+    out: &mut impl Write,
+    output_format: OutputFormat,
+) -> Result<(), FrameError> {
+    if options.get_flag("execute") && crate::flag_is_set(options, "json") {
+        return Err("--json cannot be used with interactive --execute confirmation".into());
+    }
+    let json_output = output_format == OutputFormat::Json && !options.get_flag("execute");
     let docker = DockerEngine::default();
     let mut selection = CleanupSelection::default();
     let snapshot = if options.contains_id("path") {
@@ -197,9 +230,20 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
     } else {
         None
     };
-    select_docker(options, &docker, &mut selection, out)?;
+    let docker_list = select_docker(options, &docker, &mut selection, out, json_output)?;
     if selection.filesystem().is_empty() && selection.docker().is_empty() {
         return if options.get_flag("docker-list") && !options.get_flag("execute") {
+            if let Some(docker_list) = docker_list {
+                serde_json::to_writer(
+                    &mut *out,
+                    &json!({
+                        "kind": "docker_list",
+                        "context": docker_list["context"],
+                        "candidates": docker_list["candidates"],
+                    }),
+                )?;
+                writeln!(out)?;
+            }
             Ok(())
         } else {
             Err("select at least one --path or --docker-object to review".into())
@@ -211,6 +255,40 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
         CleanupMode::Trash
     };
     let plan = selection.plan(snapshot.as_ref(), mode);
+    if json_output {
+        let rows: Vec<Value> = plan
+            .rows()
+            .iter()
+            .map(|row| {
+                let members: Vec<String> = row
+                    .members
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect();
+                json!({
+                    "target": format!("{:?}", row.target),
+                    "reasons": row.reasons,
+                    "estimate": row.estimate,
+                    "coverage": row.coverage.map(|coverage| coverage.as_str()),
+                    "blocked": row.blocked,
+                    "members": members,
+                })
+            })
+            .collect();
+        serde_json::to_writer(
+            &mut *out,
+            &json!({
+                "kind": "cleanup_preview",
+                "mode": format!("{mode:?}"),
+                "scope": snapshot.as_ref().map(|s| s.root().path.to_string_lossy().into_owned()),
+                "docker_list": docker_list,
+                "targets": rows,
+                "filesystem_estimate": snapshot.as_ref().map(|_| plan.filesystem_estimate()),
+            }),
+        )?;
+        writeln!(out)?;
+        return Ok(());
+    }
     writeln!(
         out,
         "Cleanup preview | {mode:?} | {} targets",

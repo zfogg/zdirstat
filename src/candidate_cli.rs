@@ -6,8 +6,10 @@ use std::{
 };
 
 use clap_builder::{Arg, ArgAction, ArgMatches, builder::PathBufValueParser, value_parser};
+use serde_json::{Value, json};
 use zdirstat::{
     candidates::{Reason, Report, Rules},
+    config::OutputFormat,
     index::Index,
     snapshot::{Bytes, EntryKind, Snapshot, SnapshotTimes},
     tui::FrameError,
@@ -135,6 +137,7 @@ pub(super) fn write(
     options: &ArgMatches,
     report: &Report,
     writer: &mut impl Write,
+    output_format: OutputFormat,
 ) -> Result<(), FrameError> {
     let by_path: HashMap<_, _> = report
         .candidates()
@@ -155,6 +158,58 @@ pub(super) fn write(
             next = report.candidate(group).and_then(|item| item.group);
         }
     }
+    let expanded = options.get_flag("expand-candidates");
+    if output_format == OutputFormat::Json {
+        let candidates: Vec<Value> = report
+            .candidates()
+            .iter()
+            .filter(|item| {
+                !item
+                    .group
+                    .is_some_and(|group| !expanded && !show_groups.contains(&group))
+            })
+            .map(|item| {
+                let reasons: Vec<&str> = item.reasons.iter().copied().map(Reason::as_str).collect();
+                let path = item.path.strip_prefix(&report.root).unwrap_or(&item.path);
+                let estimate = report
+                    .estimate([item.id])
+                    .expect("candidate belongs to report");
+                json!({
+                    "path": path.to_string_lossy(),
+                    "flagged": selected.contains(&item.id),
+                    "reasons": reasons,
+                    "attributed_bytes": item.attributed_bytes,
+                    "observed_bytes": item.observed_bytes,
+                    "estimated_reclaim": estimate,
+                    "age_seconds": item.age.map(|age| age.as_secs()),
+                    "coverage": item.coverage.as_str(),
+                    "stale": item.stale,
+                    "descendants": item.descendants,
+                    "observed_at": item.observed_at.map(timestamp),
+                })
+            })
+            .collect();
+        let combined = (!selected.is_empty()).then(|| {
+            report
+                .estimate(selected.iter().copied())
+                .expect("flags were validated")
+        });
+        serde_json::to_writer(
+            &mut *writer,
+            &json!({
+                "kind": "candidates",
+                "root": report.root.to_string_lossy(),
+                "coverage": report.coverage.as_str(),
+                "reference_at": timestamp(report.reference_at),
+                "revision": report.revision.map(|r| r.0),
+                "candidates": candidates,
+                "flagged_count": selected.len(),
+                "combined_estimated_reclaim": combined,
+            }),
+        )?;
+        writeln!(writer)?;
+        return Ok(());
+    }
     write!(
         writer,
         "Filesystem candidates for {:?} | coverage {} | age reference {}",
@@ -166,7 +221,6 @@ pub(super) fn write(
         write!(writer, " | index revision {}", revision.0)?;
     }
     writeln!(writer)?;
-    let expanded = options.get_flag("expand-candidates");
     if report.candidates().is_empty() {
         writeln!(writer, "No matching candidates.")?;
     }

@@ -117,9 +117,12 @@ For a single root, `POST /v1/root-query` accepts `root`, its committed `revision
 `/v1/status`, and the same `query` as `/v1/query`. Each page checks that root revision in the
 same database read and returns the global watermark observed by that read. Commits to other roots
 may advance that watermark; a change to the requested root returns HTTP 409. This fence does not
-provide a common snapshot across different roots. `POST /v1/index-report` accepts the same `root`
-and root `revision` and returns scan times, issues, and the observed global watermark under the
-same root-revision check.
+provide a common snapshot across different roots. `POST /v1/root-sorted-directory` applies the
+same `root` and root `revision` fence to sorted directory pagination (taking the same sort,
+metric, cursor, and limit fields as `/v1/sorted-directory` and returning a `SortedDirectoryPage`
+whose `watermark` is the observed global watermark). `POST /v1/index-report` accepts the same
+`root` and root `revision` and returns scan times, issues, and the observed global watermark under
+the same root-revision check.
 
 The `query.op` value is `entry` with `id`, `by_path` with `path`, `ancestry` with `id`,
 or `page` with `after`, `limit`, and `filter`. Ancestry starts with the hit and walks toward

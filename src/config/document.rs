@@ -14,7 +14,9 @@ pub enum Origin {
     Personal,
     File(Scope, PathBuf),
     Environment,
+    EnvironmentVar(&'static str),
     Dotenv(PathBuf),
+    DotenvVar(PathBuf, &'static str),
     CommandLine,
     Merged,
 }
@@ -26,7 +28,9 @@ impl fmt::Display for Origin {
             Self::Personal => f.write_str("verified personal profile"),
             Self::File(scope, path) => write!(f, "{} config {}", scope.name(), path.display()),
             Self::Environment => f.write_str("process environment ZDIRSTAT_VIM_KEYS"),
+            Self::EnvironmentVar(name) => write!(f, "process environment {name}"),
             Self::Dotenv(path) => write!(f, "dotenv {} (ZDIRSTAT_VIM_KEYS)", path.display()),
+            Self::DotenvVar(path, name) => write!(f, "dotenv {} ({name})", path.display()),
             Self::CommandLine => f.write_str("command line --vim-bindings"),
             Self::Merged => f.write_str("merged config layers"),
         }
@@ -422,6 +426,9 @@ impl Draft {
                 },
             );
         }
+        for (env_key, located) in self.config.setting_env_overlays()? {
+            merge(&mut effective, env_key, located);
+        }
         Ok(Resolved {
             saved,
             effective,
@@ -436,16 +443,21 @@ impl Draft {
                 Origin::File(self.scope().clone(), self.destination().into()),
             )
         });
-        let effective = setting_at(&resolved.effective, &key);
+        let default = if key == KeyPath::vim() {
+            Some(Located {
+                value: Value::from(false),
+                origin: Origin::Default,
+            })
+        } else {
+            super::settings::default_located(&key)
+        };
+        let effective = setting_at(&resolved.effective, &key).or_else(|| default.clone());
         let shadowed = effective
             .is_none()
             .then(|| resolved.stored.get(&key).cloned())
             .flatten();
         Entry {
-            default: (key == KeyPath::vim()).then_some(Located {
-                value: Value::from(false),
-                origin: Origin::Default,
-            }),
+            default,
             saved: setting_at(&resolved.saved, &key),
             effective,
             local,
@@ -564,7 +576,7 @@ pub(super) fn validate(doc: &DocumentMut) -> Result<(), Error> {
             "vimBindings conflicts with the tui.vim_keys alias in the same file",
         ));
     }
-    Ok(())
+    super::settings::validate_document(doc)
 }
 
 pub(super) fn vim_value(doc: &DocumentMut) -> Option<bool> {

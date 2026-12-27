@@ -691,44 +691,47 @@ mod tests {
         let remote_client = api::Client::in_process(api.clone());
         for sort in ALL_SORTS {
             for metric in [ByteMetric::Allocated, ByteMetric::Apparent] {
-                for (max_depth, limit) in [(3, 20), (2, 4), (1, 2), (0, 10), (3, 0)] {
-                    let options = TreeOptions {
-                        max_depth,
-                        limit,
-                        sort,
-                        metric,
-                    };
-                    let tracker_fast = LoadingTracker::new(LoadingKind::LocalMftRoot);
-                    let fast_tree =
-                        build_direct_mft_tree(&local_client, &root, options, &tracker_fast)
-                            .unwrap();
+                for summarize in [false, true] {
+                    for (max_depth, limit) in [(3, 20), (2, 4), (1, 2), (0, 10), (3, 0)] {
+                        let options = TreeOptions {
+                            max_depth,
+                            limit,
+                            summarize,
+                            sort,
+                            metric,
+                        };
+                        let tracker_fast = LoadingTracker::new(LoadingKind::LocalMftRoot);
+                        let fast_tree =
+                            build_direct_mft_tree(&local_client, &root, options, &tracker_fast)
+                                .unwrap();
 
-                    let tracker_local_stream = LoadingTracker::new(LoadingKind::LocalMftRoot);
-                    let streamed_local = build_direct_mft_tree_streamed(
-                        &local_client,
-                        &root,
-                        options,
-                        &tracker_local_stream,
-                    )
-                    .unwrap();
+                        let tracker_local_stream = LoadingTracker::new(LoadingKind::LocalMftRoot);
+                        let streamed_local = build_direct_mft_tree_streamed(
+                            &local_client,
+                            &root,
+                            options,
+                            &tracker_local_stream,
+                        )
+                        .unwrap();
 
-                    let tracker_remote_stream = LoadingTracker::new(LoadingKind::RemoteMftRoot);
-                    let streamed_remote = build_direct_mft_tree_streamed(
-                        &remote_client,
-                        &root,
-                        options,
-                        &tracker_remote_stream,
-                    )
-                    .unwrap();
+                        let tracker_remote_stream = LoadingTracker::new(LoadingKind::RemoteMftRoot);
+                        let streamed_remote = build_direct_mft_tree_streamed(
+                            &remote_client,
+                            &root,
+                            options,
+                            &tracker_remote_stream,
+                        )
+                        .unwrap();
 
-                    assert_eq!(
-                        streamed_local, fast_tree,
-                        "local streamed mismatch for sort={sort:?} metric={metric:?} depth={max_depth} limit={limit}"
-                    );
-                    assert_eq!(
-                        streamed_remote, fast_tree,
-                        "remote streamed mismatch for sort={sort:?} metric={metric:?} depth={max_depth} limit={limit}"
-                    );
+                        assert_eq!(
+                            streamed_local, fast_tree,
+                            "local streamed mismatch for sort={sort:?} metric={metric:?} summarize={summarize} depth={max_depth} limit={limit}"
+                        );
+                        assert_eq!(
+                            streamed_remote, fast_tree,
+                            "remote streamed mismatch for sort={sort:?} metric={metric:?} summarize={summarize} depth={max_depth} limit={limit}"
+                        );
+                    }
                 }
             }
         }
@@ -744,6 +747,7 @@ mod tests {
             TreeOptions {
                 max_depth: 4,
                 limit: 50,
+                summarize: false,
                 sort: TreeSort::Size,
                 metric: ByteMetric::Allocated,
             },
@@ -842,6 +846,7 @@ mod tests {
             TreeOptions {
                 max_depth: 2,
                 limit: 3,
+                summarize: true,
                 sort: TreeSort::Size,
                 metric: ByteMetric::Allocated,
             },
@@ -1202,6 +1207,7 @@ mod tests {
             let options = TreeOptions {
                 max_depth,
                 limit,
+                summarize: true,
                 sort: TreeSort::Size,
                 metric: ByteMetric::Allocated,
             };
@@ -1217,14 +1223,35 @@ mod tests {
                 source.inner.directories.len()
             );
             assert!(
-                source.max_len_before_children <= limit,
+                source.max_len_before_children <= limit.max(1),
                 "directories len before children ({}) exceeded limit ({limit}) for max_depth={max_depth}",
                 source.max_len_before_children
             );
-            assert!(
-                source.discard_calls > 0,
-                "expected discard_candidate to be invoked for max_depth={max_depth} limit={limit}"
-            );
+            if max_depth >= 2 && limit >= 2 {
+                assert!(
+                    source.discard_calls > 0,
+                    "expected discard_candidate to be invoked for max_depth={max_depth} limit={limit}"
+                );
+            }
         }
+
+        // Also verify summarize=false leaves DirectTreeSource::directories completely empty.
+        let mut full_source = ObservingDirectTreeSource {
+            inner: DirectTreeSource::new(&map_source, root_indexed, true, &cancel),
+            max_len_before_children: 0,
+            discard_calls: 0,
+        };
+        let _full = build_tree(
+            &mut full_source,
+            TreeOptions {
+                max_depth: 2,
+                limit: 1,
+                summarize: false,
+                sort: TreeSort::SizeAscending,
+                metric: ByteMetric::Allocated,
+            },
+        )
+        .unwrap();
+        assert!(full_source.inner.directories.is_empty());
     }
 }

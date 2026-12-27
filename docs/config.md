@@ -19,6 +19,31 @@ Repository settings are opt-in. Choose Repo in Config, pass `--config repo` to u
 
 For `vimBindings`, an explicit `--vim-bindings[=true|false]` or `--vim-keys` wins, followed by `ZDIRSTAT_VIM_KEYS` from the process, the same key from `.env` in the launch directory, and the merged TOML value. Accepted environment values are `true/false`, `yes/no`, `on/off`, and `1/0`, with surrounding whitespace and case ignored. A missing `.env` is allowed. Resolution reports malformed input with its source. Transient values are shown alongside saved values and stay out of the file. The read alias `tui.vim_keys` is accepted. When both spellings are present in one file, their boolean values must agree. Editing this setting writes `vimBindings`.
 
+### Application settings and environment variables
+
+All presentation, scan, TUI, and `tree` flags follow the same precedence (`CLI flag` > process environment > `.env` > merged TOML layers > built-in default):
+
+| TOML key            | Environment variable          | Allowed values                                                                                            | Default       |
+| ------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------- | ------------- |
+| `output`            | `ZDIRSTAT_OUTPUT`             | `"text"`, `"json"` (`--text` / `--json`)                                                                  | `"text"`      |
+| `color`             | `ZDIRSTAT_COLOR`              | `"auto"`, `"always"`, `"never"` (`--color`)                                                               | `"auto"`      |
+| `colorscheme`       | `ZDIRSTAT_COLORSCHEME`        | `"auto"`, `"dark"`, `"light"` (`--colorscheme`)                                                           | `"auto"`      |
+| `glyphs`            | `ZDIRSTAT_GLYPHS`             | `"auto"`, `"utf8"`, `"ascii"` (`--utf8` / `--ascii` / `--glyphs`)                                         | `"auto"`      |
+| `metric`            | `ZDIRSTAT_METRIC`             | `"allocated"`, `"apparent"` (`--metric`)                                                                  | `"allocated"` |
+| `age`               | `ZDIRSTAT_AGE`                | `"mtime"`, `"birth"` (`--age`)                                                                            | `"mtime"`     |
+| `scanMethod`        | `ZDIRSTAT_SCAN_METHOD`        | `"auto"`, `"walk"`, `"mft"` (`--scan-method`)                                                             | `"auto"`      |
+| `icons`             | `ZDIRSTAT_ICONS`              | `"auto"`, `"nerd"`, `"emoji"`, `"ascii"`, `"always"`, `"never"` (`--icons`)                               | `"auto"`      |
+| `mouse`             | `ZDIRSTAT_MOUSE`              | boolean (`--no-mouse`)                                                                                    | `true`        |
+| `readOnly`          | `ZDIRSTAT_READ_ONLY`          | boolean (`--read-only`)                                                                                   | `false`       |
+| `fps`               | `ZDIRSTAT_FPS`                | integer `1..=65535` (`--fps`)                                                                             | `20`          |
+| `vimBindings`       | `ZDIRSTAT_VIM_KEYS`           | boolean (`--vim-bindings`)                                                                                | `false`       |
+| `tree.depth`        | `ZDIRSTAT_TREE_DEPTH`         | integer `1..=64` (`--depth`)                                                                              | unset         |
+| `tree.displayDepth` | `ZDIRSTAT_TREE_DISPLAY_DEPTH` | integer `0..=64` (`--display-depth`)                                                                      | `4`           |
+| `tree.summarize`    | `ZDIRSTAT_TREE_SUMMARIZE`     | boolean (`--summarize`)                                                                                   | `false`       |
+| `tree.limit`        | `ZDIRSTAT_TREE_LIMIT`         | integer `1..=10000` (`--limit`)                                                                           | `20`          |
+| `tree.sort`         | `ZDIRSTAT_TREE_SORT`          | `"size"`, `"size-asc"`, `"name"`, `"modified"`, `"modified-asc"`, `"created"`, `"created-asc"` (`--sort`) | `"size-asc"`  |
+| `tree.bars`         | `ZDIRSTAT_TREE_BARS`          | boolean (`--no-bars`)                                                                                     | `true`        |
+
 If only `zwindirstat/config.toml` exists in the configuration home, user scope continues to use it and displays its path. If both files exist, the application reports the conflict. Select each by explicit path to inspect the settings before moving or merging them.
 
 ## Commands

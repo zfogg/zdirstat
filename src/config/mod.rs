@@ -3,9 +3,13 @@
 mod document;
 mod file;
 mod key;
+mod settings;
 
 pub use document::{Change, Draft, Entry, Located, Origin, Review, ValueKind};
 pub use key::KeyPath;
+pub use settings::{
+    AppSettings, GlyphPreference, IconPreference, OutputFormat, ScanMethodPreference,
+};
 
 use std::{
     env,
@@ -190,6 +194,53 @@ impl Config {
             .rev()
             .find_map(|(_, file)| document::vim_value(&file.document));
         Ok(self.resolve_vim(file_value)?.0)
+    }
+
+    /// Resolve all typed application settings across process env, `.env`,
+    /// layered config files (including an optional explicit scope), and defaults.
+    pub fn settings(&self, selected: Option<&Scope>) -> Result<AppSettings, Error> {
+        let layers = self.layers(selected)?;
+        settings::resolve_all(&self.environment, &layers)
+    }
+
+    /// Best-effort appearance resolution for early CLI help/error exits before
+    /// full command dispatch. Explicit CLI flags win over env, `.env`, and config files.
+    pub fn startup_appearance(
+        cwd: &Path,
+        selected: Option<&Scope>,
+        trusted_repo: bool,
+        cli_color: Option<crate::palette::ColorChoice>,
+        cli_theme: Option<crate::palette::Theme>,
+    ) -> crate::appearance::Appearance {
+        let resolved = Self::startup(cwd.to_path_buf(), None, trusted_repo)
+            .ok()
+            .and_then(|config| config.settings(selected).ok());
+        let env_color = || {
+            env::var(settings::ENV_COLOR)
+                .ok()
+                .as_deref()
+                .and_then(settings::parse_color_choice)
+        };
+        let env_theme = || {
+            env::var(settings::ENV_COLORSCHEME)
+                .ok()
+                .as_deref()
+                .and_then(settings::parse_colorscheme)
+                .flatten()
+        };
+        crate::appearance::Appearance {
+            color: cli_color
+                .or_else(|| resolved.map(|s| s.color))
+                .or_else(env_color)
+                .unwrap_or_default(),
+            theme: cli_theme
+                .or_else(|| resolved.and_then(|s| s.colorscheme))
+                .or_else(env_theme),
+        }
+    }
+
+    pub(super) fn setting_env_overlays(&self) -> Result<Vec<(KeyPath, Located)>, Error> {
+        settings::env_overlays(&self.environment)
     }
 
     pub fn open(&self, scope: Scope) -> Result<Draft, Error> {

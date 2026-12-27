@@ -9,7 +9,12 @@ use clap_builder::{
     builder::{OsStringValueParser, PossibleValuesParser},
 };
 use serde_json::{Value as Json, json};
-use zdirstat::config::{Change, Config, Draft, Entry, Error, Located, Review, Scope, parse_value};
+use zdirstat::{
+    config::{
+        Change, Config, Draft, Entry, Error, Located, OutputFormat, Review, Scope, parse_value,
+    },
+    map::Glyphs,
+};
 
 pub fn selector(global: bool) -> Arg {
     Arg::new("config")
@@ -69,13 +74,6 @@ pub fn command() -> Command {
                 .value_parser(PossibleValuesParser::new(["text", "json"]))
                 .help("Output format (default: text)"),
         )
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Output JSON"),
-        )
         .subcommand(
             Command::new("create")
                 .about("Create a missing file or add a local setting")
@@ -121,12 +119,27 @@ pub fn scope(matches: &ArgMatches) -> Scope {
         .map_or(Scope::User, |value| Scope::parse(value))
 }
 
+pub fn explicit_scope(matches: &ArgMatches) -> Option<Scope> {
+    matches
+        .try_get_one::<OsString>("config")
+        .ok()
+        .flatten()
+        .map(|value| Scope::parse(value))
+}
+
 pub fn startup(matches: &ArgMatches) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(Config::startup(
-        std::env::current_dir()?,
-        matches.get_one::<bool>("vim-bindings").copied(),
-        matches.get_flag("trust-repo-config"),
-    )?)
+    let vim = matches
+        .try_get_one::<bool>("vim-bindings")
+        .ok()
+        .flatten()
+        .copied();
+    let trust_repo = matches
+        .try_get_one::<bool>("trust-repo-config")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    Ok(Config::startup(std::env::current_dir()?, vim, trust_repo)?)
 }
 
 pub fn run(
@@ -134,12 +147,32 @@ pub fn run(
     output: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (action, args) = matches.subcommand().expect("validated config subcommand");
-    let mut draft = startup(args)?.open(scope(args))?;
+    let config = startup(args)?;
+    let selected_scope = scope(args);
+    let settings = config.settings(Some(&selected_scope))?;
+    let mut draft = config.open(selected_scope)?;
     let dry_run = args.get_flag("dry-run");
-    let json = args.get_flag("json")
-        || args
-            .get_one::<String>("config-format")
-            .is_some_and(|fmt| fmt == "json");
+    let cli_json = crate::flag_is_set(args, "json");
+    let cli_text = crate::flag_is_set(args, "text");
+    let config_format = args.get_one::<String>("config-format").map(String::as_str);
+    if cli_json && config_format == Some("text") {
+        return Err(Error::message("--json conflicts with --format text").into());
+    }
+    if cli_text && config_format == Some("json") {
+        return Err(Error::message("--text conflicts with --format json").into());
+    }
+    let json = if cli_json || config_format == Some("json") {
+        true
+    } else if cli_text || config_format == Some("text") {
+        false
+    } else {
+        settings.output == OutputFormat::Json
+    };
+    let glyphs = crate::resolve_effective_glyphs(
+        args,
+        settings.glyphs,
+        io::IsTerminal::is_terminal(&io::stdout()),
+    );
     let key = args
         .try_get_one::<String>("key")
         .unwrap_or(None)
@@ -154,7 +187,7 @@ pub fn run(
             ],
             None => draft.list()?,
         };
-        return report(output, &draft, &entries, None, dry_run, json);
+        return report(output, &draft, &entries, None, dry_run, json, glyphs);
     }
     let change = match (action, key) {
         ("create", None) => Change::CreateFile,
@@ -214,6 +247,7 @@ pub fn run(
         Some((&change, &target)),
         dry_run,
         json,
+        glyphs,
     )
 }
 
@@ -236,6 +270,7 @@ fn report(
     operation: Option<(&Review, &std::path::Path)>,
     dry_run: bool,
     machine: bool,
+    glyphs: Glyphs,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if machine {
         let results = entries
@@ -273,12 +308,20 @@ fn report(
     let target = operation.map_or_else(|| draft.destination(), |(_, target)| target);
     let selected = safe(&draft.path().display().to_string());
     let resolved = safe(&target.display().to_string());
+    let arrow = match glyphs {
+        Glyphs::Utf8 => "→",
+        Glyphs::Ascii => "->",
+    };
+    let sep = match glyphs {
+        Glyphs::Utf8 => "·",
+        Glyphs::Ascii => "|",
+    };
     if selected == resolved {
         writeln!(output, "Config {} ({})", selected, draft.scope().name())?;
     } else {
         writeln!(
             output,
-            "Config {} ({}) → {}",
+            "Config {} ({}) {arrow} {}",
             selected,
             draft.scope().name(),
             resolved
@@ -286,7 +329,7 @@ fn report(
     }
     if let Some((review, _)) = operation {
         let status = if dry_run { "Preview" } else { "Applied" };
-        writeln!(output, "{status} · {}", review.change.action())?;
+        writeln!(output, "{status} {sep} {}", review.change.action())?;
         if let Some(key) = review.change.key() {
             let show = |value: &Option<Located>| {
                 value

@@ -25,7 +25,9 @@ pub use selection::{
     SelectionAppend, SelectionInventoryRequest, SelectionMeasuredInventory, SelectionMeasurement,
     SelectionOffset, SelectionPageRequest, SelectionSession, SelectionStart,
 };
-pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
+pub use sorted_directory::{
+    DirectorySort, RootSortedDirectoryRequest, SortedDirectoryPage, SortedDirectoryRequest,
+};
 pub use type_sessions::{
     TypeBuildRequest, TypeClosed, TypeLookup, TypeLookupRequest, TypeRankRequest, TypeRankStart,
     TypeRankToken, TypeSession, TypeSessionRef, TypeSessionStart,
@@ -573,6 +575,13 @@ impl SnapshotData {
             subtree_scans,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDirectory {
+    pub source: crate::snapshot::Entry,
+    pub directory: crate::snapshot::Entry,
+    pub revision: Revision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

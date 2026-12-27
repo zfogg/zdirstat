@@ -5475,6 +5475,235 @@ async fn root_query_and_index_report_stay_valid_across_other_root_commits_and_re
     server.abort();
 }
 
+#[tokio::test]
+async fn root_sorted_directory_stays_valid_across_other_root_commits_and_rejects_stale_revision() {
+    use zdirstat::{
+        api::{DirectorySort, RootSortedDirectoryRequest, SortedDirectoryRequest},
+        snapshot::ByteMetric,
+    };
+
+    struct MultiRefresh(Vec<PathBuf>);
+
+    impl Refresh for MultiRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            self.0.clone()
+        }
+
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root_a = fixture.path().join("root-a");
+    let root_b = fixture.path().join("root-b");
+    fs::create_dir(&root_a).unwrap();
+    fs::create_dir(&root_b).unwrap();
+    fs::write(root_a.join("a.txt"), vec![b'a'; 100]).unwrap();
+    fs::write(root_a.join("b.txt"), vec![b'b'; 200]).unwrap();
+    fs::write(root_a.join("c.txt"), vec![b'c'; 300]).unwrap();
+    fs::write(root_b.join("other.txt"), b"other").unwrap();
+    let root_a = fs::canonicalize(root_a).unwrap();
+    let root_b = fs::canonicalize(root_b).unwrap();
+
+    let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+    let scan_a = index
+        .scan(&root_a, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_a = index.commit(&[scan_a]).unwrap().unwrap();
+    let scan_b = index
+        .scan(&root_b, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_b = index.commit(&[scan_b]).unwrap().unwrap();
+    assert_eq!(commit_a.revision, Revision(1));
+    assert_eq!(commit_b.revision, Revision(2));
+
+    let api = Api::new(
+        index.clone(),
+        Arc::new(MultiRefresh(vec![root_a.clone(), root_b.clone()])),
+    )
+    .unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+
+    // existing_root_directory pins to root A's revision (1), even though global watermark is 2.
+    let selected = client
+        .existing_root_directory(&root_a, &root_a, true, true)
+        .await
+        .unwrap()
+        .expect("root A selected");
+    assert_eq!(selected.revision, Revision(1));
+    let root_a_id = selected.directory.id;
+
+    // Fetch first sorted page of root A at its root revision.
+    let page1 = client
+        .root_sorted_directory(&RootSortedDirectoryRequest {
+            root: root_a.clone(),
+            directory: root_a_id,
+            revision: selected.revision,
+            sort: DirectorySort::Size,
+            metric: ByteMetric::Apparent,
+            after: None,
+            before: None,
+            last: false,
+            limit: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page1.watermark, Revision(2));
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.children.len(), 2);
+    let cursor = page1.next.expect("first page has continuation");
+
+    // Advance global watermark via unrelated root B while root A stays unchanged.
+    fs::write(root_b.join("later.txt"), b"updated-b").unwrap();
+    let scan_b2 = index
+        .scan(&root_b, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_b2 = index.commit(&[scan_b2]).unwrap().unwrap();
+    assert_eq!(commit_b2.revision, Revision(3));
+
+    // Contrast: global-watermark /v1/sorted-directory rejects watermark 2 with HTTP 409.
+    assert!(matches!(
+        client
+            .sorted_directory(&SortedDirectoryRequest {
+                root: root_a.clone(),
+                directory: root_a_id,
+                watermark: Revision(2),
+                sort: DirectorySort::Size,
+                metric: ByteMetric::Apparent,
+                after: Some(cursor),
+                before: None,
+                last: false,
+                limit: 2,
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+
+    // Root-scoped /v1/root-sorted-directory continues seamlessly at root A's original revision.
+    let page2 = client
+        .root_sorted_directory(&RootSortedDirectoryRequest {
+            root: root_a.clone(),
+            directory: root_a_id,
+            revision: selected.revision,
+            sort: DirectorySort::Size,
+            metric: ByteMetric::Apparent,
+            after: Some(cursor),
+            before: None,
+            last: false,
+            limit: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page2.watermark, Revision(3));
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.children.len(), 1);
+    assert!(page2.next.is_none());
+    let names: Vec<_> = page1
+        .children
+        .iter()
+        .chain(page2.children.iter())
+        .map(|row| row.entry.path.file_name().unwrap().to_os_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            std::ffi::OsString::from("c.txt"),
+            std::ffi::OsString::from("b.txt"),
+            std::ffi::OsString::from("a.txt"),
+        ]
+    );
+
+    // Committing a change to root A itself must reject A's stale revision with HTTP 409.
+    fs::write(root_a.join("d.txt"), vec![b'd'; 400]).unwrap();
+    let scan_a2 = index
+        .scan(&root_a, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit_a2 = index.commit(&[scan_a2]).unwrap().unwrap();
+    assert_eq!(commit_a2.revision, Revision(4));
+
+    assert!(matches!(
+        client
+            .root_sorted_directory(&RootSortedDirectoryRequest {
+                root: root_a.clone(),
+                directory: root_a_id,
+                revision: selected.revision,
+                sort: DirectorySort::Size,
+                metric: ByteMetric::Apparent,
+                after: None,
+                before: None,
+                last: false,
+                limit: 2,
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+
+    // Revision(0) returns 409 and unknown roots return 404.
+    assert!(matches!(
+        client
+            .root_sorted_directory(&RootSortedDirectoryRequest {
+                root: root_a.clone(),
+                directory: root_a_id,
+                revision: Revision(0),
+                sort: DirectorySort::Size,
+                metric: ByteMetric::Apparent,
+                after: None,
+                before: None,
+                last: false,
+                limit: 2,
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .root_sorted_directory(&RootSortedDirectoryRequest {
+                root: fixture.path().join("unindexed"),
+                directory: root_a_id,
+                revision: Revision(1),
+                sort: DirectorySort::Size,
+                metric: ByteMetric::Apparent,
+                after: None,
+                before: None,
+                last: false,
+                limit: 2,
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+
+    // Reading at A's new revision succeeds and observes the new child.
+    let fresh = client
+        .root_sorted_directory(&RootSortedDirectoryRequest {
+            root: root_a,
+            directory: root_a_id,
+            revision: commit_a2.revision,
+            sort: DirectorySort::Size,
+            metric: ByteMetric::Apparent,
+            after: None,
+            before: None,
+            last: false,
+            limit: 4,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fresh.watermark, Revision(4));
+    assert_eq!(fresh.total, 4);
+    assert_eq!(fresh.children[0].entry.path.file_name().unwrap(), "d.txt");
+
+    server.abort();
+}
+
 async fn wait_for_fresh_snapshot(client: &Client, root: &Path) -> SnapshotResponse {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
