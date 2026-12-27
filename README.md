@@ -16,6 +16,7 @@ Build with `cargo build --locked --release` or install from the checkout with `c
 
 ```sh
 zdirstat
+zdirstat tree . --depth 3 --limit 20
 zdirstat . --glyphs ascii --output-file map.txt
 zdirstat . --colorscheme light --output-file map.png
 zdirstat . --metric apparent --format png --width 1200 --height 800 --output-file map
@@ -34,6 +35,10 @@ Open ZIP, TAR, and gzip TAR directly by passing the archive filename. The archiv
 The default output is UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly. An extensionless file defaults to text, and a filename with an extension must use `.txt` or `.png` and agree with any explicit format. `--output` is an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
 
 Area defaults to allocated bytes, with a labeled switch to apparent bytes if allocation is unavailable across the root. Scan coverage and observation time appear with the map. In the TUI, arrows select, Enter opens, Backspace returns, `+`/`-` zoom, Shift+Arrow pans, and `q` exits. Use `--no-mouse` for a keyboard-only session. [Map controls](docs/map-tui.md)
+
+Run `zdirstat tree [PATH]` for a bounded, size-sorted directory tree on stdout (defaulting to `--depth 3` and `--limit 20` descendant entries below the root). Choose `--metric allocated|apparent` to switch byte sizing, `--sort size|size-asc|name|modified|modified-asc|created|created-asc` to change ordering, and `--no-bars` to omit proportional size bars. It supports local walks, archives, and NTFS MFT scans via `--scan-method auto|walk|mft`, as well as `--indexed`, `--index-file PATH`, `--server HOST`, and `--endpoint URL` for local or remote indexed queries.
+
+With `--glyphs auto|utf8|ascii` (default `auto`), `zdirstat tree` detects UTF-8 terminal support automatically to render box-drawing tree connectors, proportional size bars, and file icons, falling back to clean ASCII when UTF-8 is not supported or `--glyphs ascii` is requested. File icons are resolved from extensions, MIME types, and bounded local file probing for unknown regular files during local scans. Use `--icons auto|always|never` to control icons (`auto` shows Unicode icons in UTF-8 mode and omits them in ASCII, `always` emits ASCII type tags in ASCII mode, and `never` hides icons).
 
 ## Find something worth cleaning up
 
