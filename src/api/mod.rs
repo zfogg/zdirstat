@@ -510,6 +510,10 @@ pub struct IngestEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IngestRequest {
+    PrepareWatch {
+        #[serde(with = "codec::path")]
+        root: PathBuf,
+    },
     Delta {
         #[serde(with = "codec::path")]
         scope: PathBuf,
@@ -519,6 +523,8 @@ pub enum IngestRequest {
         #[serde(with = "codec::path")]
         root: PathBuf,
         entries: Vec<IngestEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_fence: Option<u64>,
     },
 }
 
@@ -531,6 +537,8 @@ pub struct IngestResponse {
     pub watching: bool,
     pub deferred: bool,
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_fence: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

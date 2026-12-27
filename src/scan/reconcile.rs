@@ -402,7 +402,7 @@ pub fn reconcile_snapshot(
         live_root,
         live_root_issues,
         &[],
-        true,
+        false,
     );
     finalize_snapshot(result.nodes, &base, result.issues, started_at, result.stats)
 }
@@ -898,7 +898,7 @@ fn reconcile_level1<'a>(
                                 obs,
                                 obs_issues,
                                 &ancestor_objs,
-                                true,
+                                false,
                             );
                             // Replace old subtree in MutableTree without counting it as removed
                             // (reconcile_dir_with_live already accounted for adds/updates/removals).
@@ -1237,6 +1237,7 @@ impl<'a> ReconcileContext<'a> {
         indexed: Option<&Entry>,
         path: &Path,
         ancestors: &[ObjectId],
+        ancestor_dirty: bool,
     ) -> SubtreeResult {
         match native::observe(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1265,9 +1266,14 @@ impl<'a> ReconcileContext<'a> {
                     SubtreeResult::empty(stats, vec![issue])
                 }
             }
-            Ok((live, live_issues)) => {
-                self.reconcile_dir_with_live(indexed, path, live, live_issues, ancestors, true)
-            }
+            Ok((live, live_issues)) => self.reconcile_dir_with_live(
+                indexed,
+                path,
+                live,
+                live_issues,
+                ancestors,
+                ancestor_dirty,
+            ),
         }
     }
 
@@ -1278,10 +1284,10 @@ impl<'a> ReconcileContext<'a> {
         live: Observation,
         live_issues: Vec<io::Error>,
         ancestors: &[ObjectId],
-        count_checked: bool,
+        ancestor_dirty: bool,
     ) -> SubtreeResult {
         let mut stats = ReconcileStats {
-            dirs_checked: u64::from(count_checked),
+            dirs_checked: 1,
             ..ReconcileStats::default()
         };
         let mut issues = Vec::new();
@@ -1346,9 +1352,10 @@ impl<'a> ReconcileContext<'a> {
             || (indexed.coverage == Coverage::Partial
                 && (self.incomplete_set.is_empty() || !indexed_children_have_incomplete));
 
+        let dir_dirty = ancestor_dirty || self.dirty_set.contains(path);
         let need_read_dir = direct_incomplete
             || indexed.stale
-            || self.dirty_set.contains(path)
+            || dir_dirty
             || indexed.object != live.object
             || indexed.modified_at != live.modified_at;
 
@@ -1427,6 +1434,7 @@ impl<'a> ReconcileContext<'a> {
             self.run_dir_tasks(
                 dir_tasks,
                 &next_ancestors,
+                dir_dirty,
                 &mut nodes,
                 &mut issues,
                 &mut stats,
@@ -1475,7 +1483,9 @@ impl<'a> ReconcileContext<'a> {
                     let child_path = path.join(&dir_child.name);
                     match remaining.remove(dir_child.name.as_os_str()) {
                         Some(old) if old.kind == EntryKind::Directory => {
-                            if self.can_reuse_clean_subtree(old) && dir_child.is_file != Some(true)
+                            if !dir_dirty
+                                && self.can_reuse_clean_subtree(old)
+                                && dir_child.is_file != Some(true)
                             {
                                 let reused = self.reuse_subtree(old);
                                 splice_subtree(&mut nodes, &mut issues, &mut stats, 0, reused);
@@ -1573,6 +1583,7 @@ impl<'a> ReconcileContext<'a> {
         self.run_dir_tasks(
             dir_tasks,
             &next_ancestors,
+            dir_dirty,
             &mut nodes,
             &mut issues,
             &mut stats,
@@ -1590,13 +1601,14 @@ impl<'a> ReconcileContext<'a> {
         &self,
         tasks: Vec<DirTask<'a>>,
         next_ancestors: &[ObjectId],
+        ancestor_dirty: bool,
         nodes: &mut Vec<Node>,
         issues: &mut Vec<ScanIssue>,
         stats: &mut ReconcileStats,
     ) {
         let execute = |task: DirTask<'a>| match task {
             DirTask::Existing(entry) => {
-                self.reconcile_directory(Some(entry), &entry.path, next_ancestors)
+                self.reconcile_directory(Some(entry), &entry.path, next_ancestors, ancestor_dirty)
             }
             DirTask::New(new_dir) => {
                 let NewDirTask {

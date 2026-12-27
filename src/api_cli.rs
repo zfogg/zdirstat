@@ -1074,12 +1074,37 @@ pub(super) fn open(
     Ok((snapshot, None))
 }
 
+/// Start and fence a recursive watcher on a loopback writable index server BEFORE
+/// performing a local directory scan, so any concurrent descendant mutation during
+/// the scan is captured and reconciled before the ingested root is declared fresh.
+pub(super) fn prepare_watch_fence_on_server(
+    config: &Config,
+    args: &ArgMatches,
+    root: &Path,
+) -> Option<u64> {
+    let client = client(config, args).ok()?;
+    if !client.is_loopback() {
+        return None;
+    }
+    let runtime = runtime().ok()?;
+    let root = dunce::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .ok()?;
+    let req = api::IngestRequest::PrepareWatch { root };
+    let resp = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), client.ingest(&req)).await })
+        .ok()
+        .and_then(Result::ok)?;
+    resp.watch_fence
+}
+
 /// Push a locally-scanned directory snapshot back to a loopback writable index server
 /// so subsequent queries hit the DB in O(1). Best-effort: never fails the CLI render.
 pub(super) fn writeback_full_root_to_server(
     config: &Config,
     args: &ArgMatches,
     snapshot: &Snapshot,
+    watch_fence: Option<u64>,
 ) {
     const MAX_HTTP_INGEST_ENTRIES: usize = 100_000;
     if snapshot.archive().is_some()
@@ -1111,6 +1136,7 @@ pub(super) fn writeback_full_root_to_server(
     let req = api::IngestRequest::FullRoot {
         root: snapshot.root().path.clone(),
         entries,
+        watch_fence,
     };
     let resp = runtime
         .block_on(async {

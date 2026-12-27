@@ -1839,6 +1839,15 @@ fn dispatch(
                 return finish(result, appearance);
             }
             Ok(api_cli::CachedViewResult::LocalFallback) => {
+                let watch_fence = if root.is_file() {
+                    None
+                } else {
+                    api_cli::prepare_watch_fence_on_server(
+                        config.as_ref().expect("indexed config"),
+                        options,
+                        root,
+                    )
+                };
                 let fallback = if root.is_file() {
                     let local_started = Instant::now();
                     zdirstat::scan::reconcile::single_file_snapshot(root)
@@ -1887,6 +1896,7 @@ fn dispatch(
                             config.as_ref().expect("indexed config"),
                             options,
                             &snapshot,
+                            watch_fence,
                         );
                     }
                     rendered

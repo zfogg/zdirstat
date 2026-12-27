@@ -52,7 +52,10 @@ const MAX_DIRTY_BRANCHES: usize = 64;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 const MANAGED_CHANGE_BATCH_INTERVAL: Duration = Duration::from_millis(500);
 const PREVIEW_ENTRY_LIMIT: usize = 20_000;
+const MAX_WATCH_FENCES: usize = 16;
+const WATCH_FENCE_TTL: Duration = Duration::from_secs(300);
 static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
+static WATCH_FENCE_GENERATION: AtomicU64 = AtomicU64::new(1);
 static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
 pub(crate) static QUEUE_WAIT: Distribution = Distribution::seconds("zdirstat.refresh.queue.wait");
 static DEBOUNCE_DURATION: Distribution = Distribution::seconds("zdirstat.daemon.debounce.duration");
@@ -409,6 +412,9 @@ struct Shared {
 /// Verified local observations pushed by a loopback CLI client to write back into the index DB.
 #[derive(Debug)]
 pub enum ClientIngestKind {
+    PrepareWatch {
+        root: PathBuf,
+    },
     Delta {
         scope: PathBuf,
         changes: Vec<crate::index::Change>,
@@ -416,6 +422,7 @@ pub enum ClientIngestKind {
     FullRoot {
         root: PathBuf,
         entries: Vec<(crate::scan::Observation, Coverage)>,
+        watch_fence: Option<u64>,
     },
 }
 
@@ -426,6 +433,7 @@ pub struct ClientIngestReport {
     pub revision: Option<Revision>,
     pub watching: bool,
     pub deferred: bool,
+    pub watch_fence: Option<u64>,
 }
 
 struct ClientIngestRequest {
@@ -1118,7 +1126,7 @@ impl RefreshHandle {
         }
         let mut dirty_paths = coalesced;
         let readonly = is_readonly_mount(scope);
-        let mut watched = watch_complete || readonly;
+        let mut watched = (watch_complete && initial_done) || readonly;
         if dirty_paths.len() > MAX_DIRTY_PATHS {
             dirty_paths.clear();
             watched = false;
@@ -1397,6 +1405,28 @@ impl Drop for Runtime {
     }
 }
 
+struct WatchFence {
+    id: u64,
+    root_object: Option<ObjectId>,
+    created_at: Instant,
+    dirty_paths: BTreeSet<PathBuf>,
+}
+
+impl WatchFence {
+    fn record_dirty(&mut self, root: &Path, branch: &Path) {
+        if self.dirty_paths.iter().any(|path| branch.starts_with(path)) {
+            return;
+        }
+        self.dirty_paths.retain(|path| !path.starts_with(branch));
+        if self.dirty_paths.len() >= MAX_DIRTY_BRANCHES {
+            self.dirty_paths.clear();
+            self.dirty_paths.insert(root.to_path_buf());
+        } else {
+            self.dirty_paths.insert(branch.to_path_buf());
+        }
+    }
+}
+
 struct RootWatch {
     path: PathBuf,
     current: Option<(Option<ObjectId>, WatchBackend)>,
@@ -1404,6 +1434,7 @@ struct RootWatch {
     dropped: Arc<AtomicU64>,
     reported_error: bool,
     initialized: bool,
+    fences: Vec<WatchFence>,
     #[cfg(target_os = "linux")]
     partial_retry_at: Option<Instant>,
     #[cfg(target_os = "linux")]
@@ -1503,6 +1534,7 @@ impl RootWatch {
             dropped: Arc::new(AtomicU64::new(0)),
             reported_error: false,
             initialized: false,
+            fences: Vec::new(),
             #[cfg(target_os = "linux")]
             partial_retry_at: None,
             #[cfg(target_os = "linux")]
@@ -1510,6 +1542,63 @@ impl RootWatch {
             #[cfg(target_os = "linux")]
             partial_exclusions: (None, None),
         }
+    }
+
+    fn prune_expired_fences(&mut self, now: Instant) {
+        self.fences
+            .retain(|fence| now.saturating_duration_since(fence.created_at) <= WATCH_FENCE_TTL);
+    }
+
+    fn has_active_fences(&mut self, now: Instant) -> bool {
+        self.prune_expired_fences(now);
+        !self.fences.is_empty()
+    }
+
+    fn invalidate_fences(&mut self) {
+        self.fences.clear();
+    }
+
+    fn issue_fence(&mut self, root_object: Option<ObjectId>, now: Instant) -> Option<u64> {
+        self.prune_expired_fences(now);
+        if !self.is_complete()
+            || self.current.as_ref().map(|(object, _)| *object) != Some(root_object)
+        {
+            self.invalidate_fences();
+            return None;
+        }
+        if self.fences.len() >= MAX_WATCH_FENCES {
+            self.fences.remove(0);
+        }
+        let id = WATCH_FENCE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.fences.push(WatchFence {
+            id,
+            root_object,
+            created_at: now,
+            dirty_paths: BTreeSet::new(),
+        });
+        Some(id)
+    }
+
+    fn take_valid_fence(
+        &mut self,
+        fence_id: u64,
+        root_object: Option<ObjectId>,
+        now: Instant,
+    ) -> Option<WatchFence> {
+        self.prune_expired_fences(now);
+        if !self.is_complete()
+            || self.current.as_ref().map(|(object, _)| *object) != Some(root_object)
+        {
+            self.invalidate_fences();
+            return None;
+        }
+        let pos = self.fences.iter().position(|fence| fence.id == fence_id)?;
+        let fence = self.fences.remove(pos);
+        (fence.root_object == root_object).then_some(fence)
+    }
+
+    fn discard_fence(&mut self, fence_id: u64) {
+        self.fences.retain(|fence| fence.id != fence_id);
     }
 
     fn is_complete(&self) -> bool {
@@ -1561,6 +1650,7 @@ impl RootWatch {
             && !retry_partial
             && matches!(self.current, Some((_, WatchBackend::Notify { .. })))
         {
+            self.invalidate_fences();
             self.overflow.store(false, Ordering::Release);
             let dropped = self.dropped.swap(0, Ordering::Relaxed);
             if dropped > 0 {
@@ -1573,6 +1663,7 @@ impl RootWatch {
             return;
         }
 
+        self.invalidate_fences();
         self.current = None;
         set_watch_complete(shared, &self.path, false);
         #[cfg(target_os = "linux")]
@@ -1768,7 +1859,10 @@ impl RootWatch {
         }
     }
 
-    fn enqueue(&self, shared: &Shared, branch: PathBuf, now: Instant) {
+    fn enqueue(&mut self, shared: &Shared, branch: PathBuf, now: Instant) {
+        for fence in &mut self.fences {
+            fence.record_dirty(&self.path, &branch);
+        }
         let mut states = shared.roots.lock().unwrap();
         for (root, state) in states.iter_mut() {
             if root == &self.path
@@ -2334,6 +2428,12 @@ fn work(
             }
             if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
                 for (id, watch) in watches.iter_mut().enumerate() {
+                    let tracked = shared.roots.lock().unwrap().contains_key(&watch.path);
+                    if !tracked && !watch.has_active_fences(now) {
+                        watch.current = None;
+                        watch.initialized = false;
+                        continue;
+                    }
                     let use_mft = settings.ntfs_mft && crate::scan::ntfs::is_ntfs_path(&watch.path);
                     watch.check(
                         &sender,
@@ -2570,6 +2670,7 @@ fn process_client_ingest(
             revision: None,
             watching: false,
             deferred: true,
+            watch_fence: None,
         }));
         return;
     }
@@ -2578,10 +2679,17 @@ fn process_client_ingest(
     apply_events(index, events, watches, shared);
 
     let result = match kind {
+        ClientIngestKind::PrepareWatch { root } => {
+            prepare_watch_fence(index, settings, shared, watches, watch_sender, events, root)
+        }
         ClientIngestKind::Delta { scope, changes } => {
             ingest_delta(index, settings, shared, writer, publish, &scope, changes)
         }
-        ClientIngestKind::FullRoot { root, entries } => ingest_full_root(
+        ClientIngestKind::FullRoot {
+            root,
+            entries,
+            watch_fence,
+        } => ingest_full_root(
             index,
             settings,
             shared,
@@ -2592,6 +2700,7 @@ fn process_client_ingest(
             publish,
             root,
             entries,
+            watch_fence,
         ),
     };
     let _ = completion.send(result);
@@ -2623,6 +2732,7 @@ fn ingest_delta(
             revision: None,
             watching: false,
             deferred: false,
+            watch_fence: None,
         });
     };
 
@@ -2652,6 +2762,7 @@ fn ingest_delta(
             revision: None,
             watching: watched,
             deferred: true,
+            watch_fence: None,
         });
     }
 
@@ -2666,6 +2777,7 @@ fn ingest_delta(
             revision: None,
             watching: watched,
             deferred: false,
+            watch_fence: None,
         });
     };
     let Ok((live_root, live_issues)) = observe_file(&root) else {
@@ -2675,6 +2787,7 @@ fn ingest_delta(
             revision: None,
             watching: watched,
             deferred: false,
+            watch_fence: None,
         });
     };
     if !live_issues.is_empty()
@@ -2687,6 +2800,7 @@ fn ingest_delta(
             revision: None,
             watching: watched,
             deferred: false,
+            watch_fence: None,
         });
     }
 
@@ -2787,6 +2901,7 @@ fn ingest_delta(
             revision: Some(expected),
             watching: watched,
             deferred: false,
+            watch_fence: None,
         });
     }
 
@@ -2884,27 +2999,23 @@ fn ingest_delta(
         revision: Some(final_rev),
         watching: watched,
         deferred: false,
+        watch_fence: None,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ingest_full_root(
+fn prepare_watch_fence(
     index: &Index,
     settings: &Settings,
     shared: &Arc<Shared>,
-    writer: &mut RuntimeWriter,
     watches: &mut Vec<RootWatch>,
     watch_sender: &mpsc::SyncSender<(usize, Event)>,
     events: &mpsc::Receiver<(usize, Event)>,
-    publish: &Publication,
     raw_root: PathBuf,
-    mut entries: Vec<(crate::scan::Observation, Coverage)>,
 ) -> Result<ClientIngestReport, String> {
     if !raw_root.is_absolute()
         || raw_root
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
-        || entries.is_empty()
     {
         return Ok(ClientIngestReport {
             accepted: false,
@@ -2912,6 +3023,7 @@ fn ingest_full_root(
             revision: None,
             watching: false,
             deferred: false,
+            watch_fence: None,
         });
     }
     let root = dunce::canonicalize(&raw_root)
@@ -2925,6 +3037,7 @@ fn ingest_full_root(
             revision: None,
             watching: false,
             deferred: false,
+            watch_fence: None,
         });
     };
     if !live_issues.is_empty() || live_root.kind != EntryKind::Directory {
@@ -2934,10 +3047,11 @@ fn ingest_full_root(
             revision: None,
             watching: false,
             deferred: false,
+            watch_fence: None,
         });
     }
 
-    // Check if an existing indexed root already covers or equals this root.
+    // Do not pre-attach a new root watch if an existing indexed root already covers it.
     {
         let read = index.read().map_err(|error| error.to_string())?;
         let existing_roots = read.roots().map_err(|error| error.to_string())?;
@@ -2956,17 +3070,17 @@ fn ingest_full_root(
                     .get(existing)
                     .is_some_and(|s| s.watch_complete);
                 return Ok(ClientIngestReport {
-                    accepted: true,
+                    accepted: false,
                     committed_changes: 0,
                     revision: Some(rev),
                     watching,
                     deferred: false,
+                    watch_fence: None,
                 });
             }
         }
     }
 
-    // Race guard: do not collide with an already-active scan on this root.
     if shared
         .roots
         .lock()
@@ -2980,22 +3094,65 @@ fn ingest_full_root(
             revision: None,
             watching: false,
             deferred: true,
+            watch_fence: None,
         });
     }
 
-    entries.sort_by_key(|(obs, _)| obs.path.components().count());
-    let Some((first_obs, _)) = entries.first() else {
-        return Ok(ClientIngestReport {
-            accepted: false,
-            committed_changes: 0,
-            revision: None,
-            watching: false,
-            deferred: false,
-        });
+    let watch_id = match watches.iter().position(|w| w.path == root) {
+        Some(id) => id,
+        None => {
+            watches.push(RootWatch::new(root.clone()));
+            watches.len() - 1
+        }
     };
-    if dunce::simplified(&first_obs.path) != dunce::simplified(&root)
-        || first_obs.kind != EntryKind::Directory
-        || first_obs.object != live_root.object
+    let use_mft = settings.ntfs_mft && crate::scan::ntfs::is_ntfs_path(&root);
+    watches[watch_id].check(
+        watch_sender,
+        watch_id,
+        shared,
+        settings.state_directory.as_deref(),
+        settings.index_file.as_deref(),
+        use_mft,
+    );
+    #[cfg(windows)]
+    watches[watch_id].poll_journal(
+        watch_sender,
+        watch_id,
+        shared,
+        settings.state_directory.as_deref(),
+        settings.index_file.as_deref(),
+    );
+    apply_events(index, events, watches, shared);
+    let fence = watches[watch_id].issue_fence(live_root.object, Instant::now());
+    Ok(ClientIngestReport {
+        accepted: fence.is_some(),
+        committed_changes: 0,
+        revision: None,
+        watching: fence.is_some(),
+        deferred: false,
+        watch_fence: fence,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_full_root(
+    index: &Index,
+    settings: &Settings,
+    shared: &Arc<Shared>,
+    writer: &mut RuntimeWriter,
+    watches: &mut Vec<RootWatch>,
+    watch_sender: &mpsc::SyncSender<(usize, Event)>,
+    events: &mpsc::Receiver<(usize, Event)>,
+    publish: &Publication,
+    raw_root: PathBuf,
+    mut entries: Vec<(crate::scan::Observation, Coverage)>,
+    watch_fence: Option<u64>,
+) -> Result<ClientIngestReport, String> {
+    if !raw_root.is_absolute()
+        || raw_root
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || entries.is_empty()
     {
         return Ok(ClientIngestReport {
             accepted: false,
@@ -3003,13 +3160,144 @@ fn ingest_full_root(
             revision: None,
             watching: false,
             deferred: false,
+            watch_fence: None,
+        });
+    }
+    let root = dunce::canonicalize(&raw_root)
+        .unwrap_or(raw_root)
+        .components()
+        .collect::<PathBuf>();
+    let discard_fence = |watches: &mut [RootWatch], root: &Path, fence_id: Option<u64>| {
+        if let Some(fence_id) = fence_id
+            && let Some(watch) = watches.iter_mut().find(|w| w.path == root)
+        {
+            watch.discard_fence(fence_id);
+        }
+    };
+    let Ok((live_root, live_issues)) = observe_file(&root) else {
+        discard_fence(watches, &root, watch_fence);
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+            watch_fence: None,
+        });
+    };
+    if !live_issues.is_empty() || live_root.kind != EntryKind::Directory {
+        discard_fence(watches, &root, watch_fence);
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+            watch_fence: None,
+        });
+    }
+
+    // Check if an existing indexed root already covers or equals this root.
+    {
+        let read = index.read().map_err(|error| error.to_string())?;
+        let existing_roots = read.roots().map_err(|error| error.to_string())?;
+        if let Some(existing) = existing_roots.iter().find(|candidate| {
+            dunce::simplified(candidate) == dunce::simplified(&root)
+                || dunce::simplified(&root).starts_with(dunce::simplified(candidate))
+        }) {
+            let rev = read
+                .root_revision(existing)
+                .map_err(|error| error.to_string())?;
+            if rev > Revision(0) {
+                discard_fence(watches, &root, watch_fence);
+                let watching = shared
+                    .roots
+                    .lock()
+                    .unwrap()
+                    .get(existing)
+                    .is_some_and(|s| s.watch_complete);
+                return Ok(ClientIngestReport {
+                    accepted: true,
+                    committed_changes: 0,
+                    revision: Some(rev),
+                    watching,
+                    deferred: false,
+                    watch_fence: None,
+                });
+            }
+        }
+    }
+
+    // Race guard: do not collide with an already-active scan on this root.
+    if shared
+        .roots
+        .lock()
+        .unwrap()
+        .get(&root)
+        .is_some_and(|state| state.active || state.managed_initial_pending)
+    {
+        discard_fence(watches, &root, watch_fence);
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: true,
+            watch_fence: None,
+        });
+    }
+
+    entries.sort_by_key(|(obs, _)| obs.path.components().count());
+    let Some((first_obs, _)) = entries.first() else {
+        discard_fence(watches, &root, watch_fence);
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+            watch_fence: None,
+        });
+    };
+    if dunce::simplified(&first_obs.path) != dunce::simplified(&root)
+        || first_obs.kind != EntryKind::Directory
+        || first_obs.object != live_root.object
+    {
+        discard_fence(watches, &root, watch_fence);
+        return Ok(ClientIngestReport {
+            accepted: false,
+            committed_changes: 0,
+            revision: None,
+            watching: false,
+            deferred: false,
+            watch_fence: None,
         });
     }
     let scanned_root_mtime = first_obs.modified_at;
 
+    // Drain any buffered events BEFORE checking/consuming the pre-scan watch fence
+    // so an overflow or nested-file mutation during the client's scan is never missed.
+    if let Some(existing_watch_id) = watches.iter().position(|w| w.path == root) {
+        #[cfg(windows)]
+        watches[existing_watch_id].poll_journal(
+            watch_sender,
+            existing_watch_id,
+            shared,
+            settings.state_directory.as_deref(),
+            settings.index_file.as_deref(),
+        );
+        let _ = existing_watch_id;
+    }
+    apply_events(index, events, watches, shared);
+
+    let now = Instant::now();
+    let valid_fence = watch_fence.and_then(|fence_id| {
+        let watch_id = watches.iter().position(|w| w.path == root)?;
+        watches[watch_id].take_valid_fence(fence_id, live_root.object, now)
+    });
+
     // Step 1: Register the root in Shared and attach a live RootWatch BEFORE committing
     // so any concurrent FS mutation during commit is captured by the kernel watcher.
-    let now = Instant::now();
     {
         let mut states = shared.roots.lock().unwrap();
         states.entry(root.clone()).or_insert_with(|| RootState {
@@ -3092,8 +3380,21 @@ fn ingest_full_root(
         .and_then(|r| r.root_revision(&root))
         .map_err(|error| error.to_string())?;
 
-    // Step 3: Drain any watch events and verify root didn't change between scan & watch attach.
+    // Step 3: Drain any watch events and decide freshness.
+    // Only declare the ingested root fresh if a complete watcher was already fenced BEFORE
+    // the client started scanning and stayed unbroken through commit. Otherwise a nested
+    // descendant could have changed between scan and watcher attachment without changing
+    // the root directory's mtime, so require reconciliation before marking fresh.
+    #[cfg(windows)]
+    watches[watch_id].poll_journal(
+        watch_sender,
+        watch_id,
+        shared,
+        settings.state_directory.as_deref(),
+        settings.index_file.as_deref(),
+    );
     apply_events(index, events, watches, shared);
+    let watch_still_complete = watches[watch_id].is_complete();
     let post_unchanged = observe_file(&root).is_ok_and(|(post, post_issues)| {
         post_issues.is_empty()
             && post.kind == EntryKind::Directory
@@ -3104,9 +3405,23 @@ fn ingest_full_root(
         let mut states = shared.roots.lock().unwrap();
         if let Some(state) = states.get_mut(&root) {
             let now = Instant::now();
-            state.last_completed = Some(SystemTime::now());
-            state.reconcile_at = now + settings.reconcile_interval;
-            if !post_unchanged {
+            if let Some(fence) = valid_fence
+                && watch_still_complete
+            {
+                state.last_completed = Some(SystemTime::now());
+                state.reconcile_at = now + settings.reconcile_interval;
+                for dirty in fence.dirty_paths {
+                    state.enqueue(&root, dirty, now);
+                }
+                if !post_unchanged {
+                    state.enqueue(&root, root.clone(), now);
+                }
+            } else {
+                // Watcher was not fenced prior to scan (or lost completeness/overflowed).
+                // Keep `last_completed = None` and immediately schedule reconciliation of
+                // all descendants before advertising the root as fresh.
+                state.last_completed = None;
+                state.reconcile_at = now;
                 state.enqueue(&root, root.clone(), now);
             }
             state.watch_complete
@@ -3121,6 +3436,7 @@ fn ingest_full_root(
         revision: Some(final_rev),
         watching,
         deferred: false,
+        watch_fence: None,
     })
 }
 
@@ -7784,6 +8100,360 @@ mod tests {
                 watched: false,
                 dirty_paths: Vec::new(),
             })
+        );
+    }
+
+    #[test]
+    fn unfenced_full_root_ingest_does_not_mark_fresh_when_nested_file_changes_before_watch_attach()
+    {
+        use crate::{
+            scan::{
+                NativeSnapshotProvider,
+                reconcile::{ReconcileHints, reconcile_snapshot, snapshot_to_entries},
+            },
+            snapshot::Bytes,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let subdir = root.join("subdir");
+        let file = subdir.join("file.bin");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&file, vec![b'a'; 100]).unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let subdir = root.join("subdir");
+        let file = subdir.join("file.bin");
+
+        // Capture client snapshot BEFORE any watcher is attached.
+        let client_snapshot = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let entries = snapshot_to_entries(&client_snapshot);
+        let root_mtime_before = std::fs::metadata(&root).unwrap().modified().unwrap();
+
+        // Mutate nested root/subdir/file in place after the snapshot and before watcher attach;
+        // root directory's mtime stays unchanged.
+        std::fs::write(&file, vec![b'b'; 4096]).unwrap();
+        let root_mtime_after = std::fs::metadata(&root).unwrap().modified().unwrap();
+        assert_eq!(root_mtime_before, root_mtime_after);
+
+        let anchor = temp.path().join("anchor");
+        std::fs::create_dir(&anchor).unwrap();
+        let handle = RefreshHandle::new(vec![anchor]).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let settings = Settings {
+            resumable_initial_walk: false,
+            reconcile_interval: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        let mut watches = Vec::new();
+        let (watch_sender, events) = mpsc::sync_channel(64);
+
+        let report = ingest_full_root(
+            &index,
+            &settings,
+            &handle.0,
+            &mut writer,
+            &mut watches,
+            &watch_sender,
+            &events,
+            &publication,
+            root.clone(),
+            entries,
+            None,
+        )
+        .unwrap();
+        assert!(report.accepted);
+        assert!(report.committed_changes > 0);
+
+        // Must NOT be declared fresh until reconciliation verifies descendants.
+        let sync = handle.scope_sync_state(&root, &root).unwrap();
+        assert!(!sync.fresh, "unfenced ingest must not be declared fresh");
+        assert!(
+            !sync.watched,
+            "unfenced ingest must not claim watched baseline before reconciliation"
+        );
+        assert_eq!(sync.dirty_paths, vec![root.clone()]);
+        {
+            let states = handle.0.roots.lock().unwrap();
+            let state = states.get(&root).unwrap();
+            assert!(state.last_completed.is_none());
+            assert!(state.reconcile_at <= Instant::now());
+        }
+
+        // An immediate client reconciliation using this sync state must inspect
+        // root/subdir/file and observe the updated 4096-byte size.
+        let committed = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        let hints = ReconcileHints {
+            fresh: sync.fresh,
+            watched: sync.watched,
+            dirty_paths: &sync.dirty_paths,
+            incomplete_dirs: &[],
+        };
+        let reconciled = reconcile_snapshot(committed, &hints, false).unwrap();
+        assert_eq!(
+            reconciled.snapshot.root().subtree_bytes.apparent,
+            Bytes::Known(4096)
+        );
+    }
+
+    #[test]
+    fn fenced_full_root_ingest_tracks_nested_mutation_and_stays_fresh_when_clean() {
+        use crate::{
+            scan::{
+                NativeSnapshotProvider,
+                reconcile::{ReconcileHints, reconcile_snapshot, snapshot_to_entries},
+            },
+            snapshot::Bytes,
+        };
+        use notify::event::DataChange;
+
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().join("anchor");
+        std::fs::create_dir(&anchor).unwrap();
+        let handle = RefreshHandle::new(vec![anchor]).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let settings = Settings {
+            resumable_initial_walk: false,
+            reconcile_interval: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        let mut watches = Vec::new();
+        let (watch_sender, events) = mpsc::sync_channel(64);
+
+        // Part A: Clean fenced ingest is immediately fresh.
+        let clean_root = temp.path().join("clean");
+        let clean_sub = clean_root.join("subdir");
+        let clean_file = clean_sub.join("file.bin");
+        std::fs::create_dir_all(&clean_sub).unwrap();
+        std::fs::write(&clean_file, vec![b'c'; 256]).unwrap();
+        let clean_root = dunce::canonicalize(&clean_root).unwrap();
+
+        let prep = prepare_watch_fence(
+            &index,
+            &settings,
+            &handle.0,
+            &mut watches,
+            &watch_sender,
+            &events,
+            clean_root.clone(),
+        )
+        .unwrap();
+        assert!(prep.accepted);
+        let fence_id = prep.watch_fence.expect("complete watch issues a fence");
+
+        let clean_snap = NativeSnapshotProvider
+            .scan(&clean_root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let clean_entries = snapshot_to_entries(&clean_snap);
+        let report = ingest_full_root(
+            &index,
+            &settings,
+            &handle.0,
+            &mut writer,
+            &mut watches,
+            &watch_sender,
+            &events,
+            &publication,
+            clean_root.clone(),
+            clean_entries,
+            Some(fence_id),
+        )
+        .unwrap();
+        assert!(report.accepted);
+        assert!(report.committed_changes > 0);
+        assert_eq!(
+            handle.scope_sync_state(&clean_root, &clean_root),
+            Some(ScopeSyncState {
+                fresh: true,
+                watched: true,
+                dirty_paths: Vec::new(),
+            })
+        );
+
+        // Part B: Fenced ingest with a nested file mutation during scan records the dirty
+        // descendant so the root is NOT declared fresh until reconciled.
+        let dirty_root = temp.path().join("dirty");
+        let dirty_sub = dirty_root.join("subdir");
+        let dirty_file = dirty_sub.join("file.bin");
+        std::fs::create_dir_all(&dirty_sub).unwrap();
+        std::fs::write(&dirty_file, vec![b'd'; 100]).unwrap();
+        let dirty_root = dunce::canonicalize(&dirty_root).unwrap();
+        let dirty_file = dirty_root.join("subdir").join("file.bin");
+
+        let prep = prepare_watch_fence(
+            &index,
+            &settings,
+            &handle.0,
+            &mut watches,
+            &watch_sender,
+            &events,
+            dirty_root.clone(),
+        )
+        .unwrap();
+        let fence_id = prep.watch_fence.expect("complete watch issues a fence");
+        let dirty_watch_id = watches
+            .iter()
+            .position(|watch| watch.path == dirty_root)
+            .unwrap();
+
+        let dirty_snap = NativeSnapshotProvider
+            .scan(&dirty_root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let dirty_entries = snapshot_to_entries(&dirty_snap);
+        let root_mtime_before = std::fs::metadata(&dirty_root).unwrap().modified().unwrap();
+
+        // Mutate nested file while fence is active (root mtime stays unchanged).
+        std::fs::write(&dirty_file, vec![b'e'; 4096]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dirty_root).unwrap().modified().unwrap(),
+            root_mtime_before
+        );
+        // Deliver the fenced watcher event deterministically before ingest.
+        watch_sender
+            .send((
+                dirty_watch_id,
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                    .add_path(dirty_file.clone()),
+            ))
+            .unwrap();
+
+        let report = ingest_full_root(
+            &index,
+            &settings,
+            &handle.0,
+            &mut writer,
+            &mut watches,
+            &watch_sender,
+            &events,
+            &publication,
+            dirty_root.clone(),
+            dirty_entries,
+            Some(fence_id),
+        )
+        .unwrap();
+        assert!(report.accepted);
+        assert!(report.committed_changes > 0);
+
+        let sync = handle.scope_sync_state(&dirty_root, &dirty_root).unwrap();
+        assert!(
+            !sync.fresh,
+            "mutated fenced root must not be declared fresh"
+        );
+        assert!(sync.watched);
+        assert!(
+            sync.dirty_paths
+                .iter()
+                .any(|path| dirty_file.starts_with(path)),
+            "expected dirty_paths to cover {dirty_file:?}, got {:?}",
+            sync.dirty_paths
+        );
+
+        let committed = index
+            .read()
+            .unwrap()
+            .snapshot(&dirty_root)
+            .unwrap()
+            .unwrap();
+        let hints = ReconcileHints {
+            fresh: sync.fresh,
+            watched: sync.watched,
+            dirty_paths: &sync.dirty_paths,
+            incomplete_dirs: &[],
+        };
+        let reconciled = reconcile_snapshot(committed, &hints, false).unwrap();
+        assert_eq!(
+            reconciled.snapshot.root().subtree_bytes.apparent,
+            Bytes::Known(4096)
+        );
+    }
+
+    #[test]
+    fn unfenced_full_root_ingest_background_reconcile_updates_nested_file_and_reaches_fresh() {
+        use crate::{
+            scan::{NativeSnapshotProvider, reconcile::snapshot_to_entries},
+            snapshot::Bytes,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().join("anchor");
+        let target = temp.path().join("target");
+        let subdir = target.join("subdir");
+        let file = subdir.join("file.bin");
+        std::fs::create_dir_all(&anchor).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&file, vec![b'a'; 100]).unwrap();
+        let target = dunce::canonicalize(&target).unwrap();
+        let file = target.join("subdir").join("file.bin");
+
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let handle = RefreshHandle::new(vec![anchor]).unwrap();
+        let settings = Settings {
+            resumable_initial_walk: false,
+            reconcile_interval: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        let _runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings,
+            handle.clone(),
+            |_| Ok(()),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+
+        // Snapshot target BEFORE watcher attachment, then mutate target/subdir/file in place.
+        let client_snapshot = NativeSnapshotProvider
+            .scan(&target, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let entries = snapshot_to_entries(&client_snapshot);
+        let root_mtime_before = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::fs::write(&file, vec![b'z'; 4096]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            root_mtime_before
+        );
+
+        let rx = handle
+            .ingest_client_update(ClientIngestKind::FullRoot {
+                root: target.clone(),
+                entries,
+                watch_fence: None,
+            })
+            .unwrap();
+        let report = rx.blocking_recv().unwrap().unwrap();
+        assert!(report.accepted);
+        assert!(report.committed_changes > 0);
+
+        // Wait until background reconciliation completes and marks the root fresh.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let sync = handle.scope_sync_state(&target, &target);
+            if sync.as_ref().is_some_and(|state| state.fresh) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unfenced ingested root did not finish reconciling to fresh: {sync:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let read = index.read().unwrap();
+        let indexed_root = read.by_path(&target, &target).unwrap().unwrap();
+        let indexed_file = read.by_path(&target, &file).unwrap().unwrap();
+        assert_eq!(
+            indexed_file.entry.observed_bytes.apparent,
+            Bytes::Known(4096)
+        );
+        assert_eq!(
+            indexed_root.entry.subtree_bytes.apparent,
+            Bytes::Known(4096)
         );
     }
 }

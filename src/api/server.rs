@@ -2066,16 +2066,24 @@ async fn ingest(
 ) -> Result<Json<IngestResponse>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     let kind = match request {
+        IngestRequest::PrepareWatch { root } => {
+            crate::daemon::ClientIngestKind::PrepareWatch { root }
+        }
         IngestRequest::Delta { scope, changes } => crate::daemon::ClientIngestKind::Delta {
             scope,
             changes: changes.into_iter().map(Into::into).collect(),
         },
-        IngestRequest::FullRoot { root, entries } => crate::daemon::ClientIngestKind::FullRoot {
+        IngestRequest::FullRoot {
+            root,
+            entries,
+            watch_fence,
+        } => crate::daemon::ClientIngestKind::FullRoot {
             root,
             entries: entries
                 .into_iter()
                 .map(|entry| (entry.observation.into(), entry.coverage))
                 .collect(),
+            watch_fence,
         },
     };
     let Some(receiver) = api.inner.refresh.ingest(kind) else {
@@ -2086,6 +2094,7 @@ async fn ingest(
             watching: false,
             deferred: false,
             read_only: true,
+            watch_fence: None,
         }));
     };
     let report = match timeout(REQUEST_TIMEOUT, receiver).await {
@@ -2098,6 +2107,7 @@ async fn ingest(
                 watching: false,
                 deferred: true,
                 read_only: false,
+                watch_fence: None,
             }));
         }
     };
@@ -2108,6 +2118,7 @@ async fn ingest(
         watching: report.watching,
         deferred: report.deferred,
         read_only: false,
+        watch_fence: report.watch_fence,
     }))
 }
 

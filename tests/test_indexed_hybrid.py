@@ -955,6 +955,119 @@ def test_ingest_rejects_stale_timestamp_upsert_race(
         assert res_dir.profile.apparent_bytes == tree.total_apparent_bytes
 
 
+def test_full_root_writeback_nested_file_changed_before_watch_attach_not_stale(
+    make_tree: Callable[..., TreeSpec],
+    start_server: Callable[..., AbstractContextManager[ServerHandle]],
+    run_zdirstat: Callable[..., RunResult],
+    tmp_path: Path,
+) -> None:
+    """Nested file edit before watcher attach is never served stale as fresh."""
+    anchor = make_tree("wb_race_anchor", num_dirs=1, files_per_dir=2, base_size=256)
+    race_root = (tmp_path / "wb_nested_race").resolve()
+    subdir = race_root / "subdir"
+    nested_file = subdir / "file.bin"
+    subdir.mkdir(parents=True)
+    nested_file.write_bytes(b"a" * 100)
+
+    def encode_path(path: Path) -> str:
+        return "unix:" + str(path).encode("utf-8").hex()
+
+    def make_entry(path: Path, kind: str) -> dict[str, Any]:
+        st = path.stat()
+        now_ns = str(time.time_ns())
+        size = st.st_size if kind == "File" else 0
+        return {
+            "observation": {
+                "path": encode_path(path),
+                "kind": kind,
+                "object": {"volume": st.st_dev, "file": str(st.st_ino)},
+                "links": st.st_nlink,
+                "bytes": {
+                    "apparent": {"Known": size},
+                    "allocated": {"Known": st.st_blocks * 512 if kind == "File" else 0},
+                },
+                "observed_at": now_ns,
+                "modified_at": str(st.st_mtime_ns),
+                "created_at": None,
+            },
+            "coverage": "Complete",
+        }
+
+    # Capture client snapshot of root/subdir/file (100 B) BEFORE watcher attachment.
+    stale_entries = [
+        make_entry(race_root, "Directory"),
+        make_entry(subdir, "Directory"),
+        make_entry(nested_file, "File"),
+    ]
+    root_mtime_before = race_root.stat().st_mtime_ns
+
+    # Mutate root/subdir/file in place to 4096 B before any watcher attaches;
+    # root's own directory mtime does NOT change.
+    nested_file.write_bytes(b"b" * 4096)
+    assert race_root.stat().st_mtime_ns == root_mtime_before
+
+    with start_server(roots=[anchor.root], run_indexer=True) as server:
+        server.wait_indexed(anchor.root)
+
+        # Push unfenced full_root payload (watcher attaches AFTER the nested edit).
+        payload = {
+            "kind": "full_root",
+            "root": encode_path(race_root),
+            "entries": stale_entries,
+        }
+        req = urllib.request.Request(
+            f"{server.endpoint}/v1/ingest",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            reply = json.loads(resp.read().decode("utf-8"))
+        assert reply["accepted"] is True
+        assert reply["committed_changes"] == 3
+
+        # Immediate query must NEVER return the stale 100-byte size!
+        res_immediate = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(race_root),
+            ]
+        )
+        assert res_immediate.returncode == 0, res_immediate.stderr
+        assert res_immediate.profile.apparent_bytes == 4096
+
+        # Once background reconciliation completes, queries settle to O(1) with 4096 B.
+        settled: RunResult | None = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            attempt = run_zdirstat(
+                [
+                    "--indexed=true",
+                    "--server",
+                    server.endpoint,
+                    "--metric",
+                    "apparent",
+                    str(race_root),
+                ]
+            )
+            assert attempt.returncode == 0, attempt.stderr
+            assert attempt.profile.apparent_bytes == 4096
+            if attempt.profile.o1_fast_path:
+                settled = attempt
+                break
+            time.sleep(0.03)
+
+        assert settled is not None, (
+            "Unfenced full-root ingest did not reconcile to O(1)"
+        )
+        assert settled.profile.mode == "server_o1_dir"
+        assert settled.profile.apparent_bytes == 4096
+
+
 @pytest.mark.parametrize("otel_mode", ["disabled", "spaniel", "dead_port"])
 def test_otel_telemetry_overhead_across_configs(
     otel_mode: str,
