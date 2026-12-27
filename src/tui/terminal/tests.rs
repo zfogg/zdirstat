@@ -7208,6 +7208,8 @@ mod paged_host_races {
             let mut panel = crate::tui::types::TypePanel::new(index, ByteMetric::Apparent);
             panel.action(Action::ToggleMark, false, Rect::new(0, 0, 40, 15));
             let marked = panel.marked_keys().cloned().collect();
+            map.remote_types = true;
+            map.remote_types_ready = true;
             map.types = Some(panel);
             map.panels.toggle(Pane::Types);
             map.panels.set_focus(Pane::Types);

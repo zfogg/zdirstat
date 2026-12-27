@@ -7450,7 +7450,8 @@ where
                 .is_some_and(|state| state.active || state.following)
             || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
-                workspace.search_open
+                workspace.paged.is_some()
+                    || workspace.search_open
                     || workspace.multi_capture.is_some()
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
