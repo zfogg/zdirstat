@@ -1216,3 +1216,124 @@ fn walk_and_local_sqlite_index_render_byte_for_byte_identical_output() {
         }
     }
 }
+
+// ============================================================================
+// 6. Header path truncation on 80-col TTY & symlink `@` symmetry
+// ============================================================================
+
+#[test]
+fn tty_header_truncation_and_symlink_indicator_symmetry() {
+    let long_root = PathBuf::from(
+        "/workspace/organization/repositories/zdirstat/worktrees/terminal_file_icons",
+    );
+    let entries = vec![
+        make_entry(
+            1,
+            None,
+            long_root.clone(),
+            EntryKind::Directory,
+            known(0, 0),
+            known(4_096, 4_096),
+        ),
+        make_entry(
+            2,
+            Some(1),
+            long_root.join("current_link"),
+            EntryKind::Symlink,
+            known(64, 64),
+            known(64, 64),
+        ),
+        make_entry(
+            3,
+            Some(1),
+            long_root.join("main.rs"),
+            EntryKind::File,
+            known(4_032, 4_032),
+            known(4_032, 4_032),
+        ),
+    ];
+    let snapshot = Snapshot::new(
+        EntryId(1),
+        entries,
+        SnapshotTimes {
+            started_at: UNIX_EPOCH + Duration::from_secs(1_699_999_990),
+            finished_at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            reference_at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .unwrap();
+    let tree = build_snapshot_tree(
+        &snapshot,
+        TreeOptions {
+            max_depth: 3,
+            limit: 20,
+            sort: TreeSort::Size,
+            metric: ByteMetric::Allocated,
+        },
+    )
+    .unwrap();
+
+    // Long root path on 80-col TTY truncates path on the left while preserving metadata suffix.
+    let dark_tc = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    for (glyphs, expected_prefix, expected_suffix) in [
+        (Glyphs::Utf8, "…", " · allocated · sort: size · depth 3"),
+        (Glyphs::Ascii, "...", " | allocated | sort: size | depth 3"),
+    ] {
+        let opts = RenderOptions {
+            glyphs,
+            icons: IconMode::Auto,
+            bars: true,
+            width: Some(80),
+            is_tty: true,
+            probe_local: false,
+        };
+        let plain = render_tree(&tree, opts);
+        let styled = render_tree_styled(
+            &tree,
+            opts,
+            |role| dark_tc.anstyle(role),
+            |color| dark_tc.size_anstyle(color),
+        );
+        assert_eq!(strip_ansi(&styled), plain);
+
+        let header = plain.lines().next().unwrap();
+        assert!(UnicodeWidthStr::width(header) <= 79, "got: {header:?}");
+        assert!(header.starts_with(expected_prefix), "got: {header:?}");
+        assert!(header.ends_with(expected_suffix), "got: {header:?}");
+    }
+
+    // Symlink `@` symmetry: shown ONLY when no icon/tag is displayed.
+    for (glyphs, icons, expected_tail) in [
+        (Glyphs::Utf8, IconMode::Auto, "🔗 current_link"),
+        (Glyphs::Utf8, IconMode::Always, "🔗 current_link"),
+        (Glyphs::Utf8, IconMode::Never, "└── current_link@"),
+        (Glyphs::Ascii, IconMode::Auto, "`-- current_link@"),
+        (Glyphs::Ascii, IconMode::Always, "[L] current_link"),
+        (Glyphs::Ascii, IconMode::Never, "`-- current_link@"),
+    ] {
+        let out = render_tree(
+            &tree,
+            RenderOptions {
+                glyphs,
+                icons,
+                bars: true,
+                width: Some(90),
+                is_tty: false,
+                probe_local: false,
+            },
+        );
+        if glyphs == Glyphs::Ascii {
+            assert!(out.is_ascii());
+        }
+        let link_line = find_line(&out, "current_link");
+        assert!(
+            link_line.ends_with(expected_tail),
+            "({glyphs:?}, {icons:?}) expected tail {expected_tail:?}, got {link_line:?}"
+        );
+    }
+}

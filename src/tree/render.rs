@@ -12,7 +12,10 @@ use crate::{
     file_type::{EntryIcon, ProbePolicy, resolve_entry},
     map::{Glyphs, StyleRole, escape_label},
     snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryKind},
-    util::format::{ByteUnits, SizeColor, display_path, ellipsis, format_byte_measure, size_color},
+    util::format::{
+        ByteUnits, SizeColor, display_path, ellipsis, format_byte_measure, size_color,
+        truncate_path_start,
+    },
 };
 
 use super::{BoundedTree, TreeLine, TreeLineKind, TreeSort};
@@ -138,6 +141,7 @@ where
     let header_spans = build_header_spans(
         tree,
         options.glyphs,
+        max_cols,
         focus_style,
         muted_style,
         warning_style,
@@ -199,12 +203,10 @@ where
                 }
 
                 let mut name = entry_name(entry_display_path, options.glyphs);
-                if entry.kind == EntryKind::Directory && !name.ends_with(['/', '\\']) {
+                if entry.kind == EntryKind::Directory && !name.ends_with(std::path::is_separator) {
                     name.push('/');
                 }
-                if entry.kind == EntryKind::Symlink
-                    && (icon.is_none() || options.glyphs == Glyphs::Ascii)
-                {
+                if entry.kind == EntryKind::Symlink && icon.is_none() {
                     name.push('@');
                 }
 
@@ -329,38 +331,54 @@ fn emit_line(
 fn build_header_spans(
     tree: &BoundedTree,
     glyphs: Glyphs,
+    max_cols: Option<usize>,
     focus_style: anstyle::Style,
     muted_style: anstyle::Style,
     warning_style: anstyle::Style,
 ) -> Vec<Span> {
+    const MIN_TRUNCATED_PATH_COLS: usize = 6;
+
     let sep = match glyphs {
         Glyphs::Utf8 => " · ",
         Glyphs::Ascii => " | ",
     };
-    let root_text = display_path(&tree.root_display_path, glyphs);
+    let mut root_text = display_path(&tree.root_display_path, glyphs);
     let metric = metric_label(tree.requested_metric, tree.effective_metric);
     let sort = sort_label(tree.sort);
 
-    let mut spans = vec![
-        Span::new(focus_style, root_text),
-        Span::new(
-            muted_style,
-            format!(
-                "{sep}{metric}{sep}sort: {sort}{sep}depth {}",
-                tree.max_depth
-            ),
+    let mut suffix_spans = vec![Span::new(
+        muted_style,
+        format!(
+            "{sep}{metric}{sep}sort: {sort}{sep}depth {}",
+            tree.max_depth
         ),
-    ];
+    )];
 
     if tree.root.coverage != Coverage::Complete {
-        spans.push(Span::new(muted_style, sep.to_owned()));
-        spans.push(Span::new(warning_style, "partial coverage".to_owned()));
+        suffix_spans.push(Span::new(muted_style, sep.to_owned()));
+        suffix_spans.push(Span::new(warning_style, "partial coverage".to_owned()));
     }
     if tree.root.stale {
-        spans.push(Span::new(muted_style, sep.to_owned()));
-        spans.push(Span::new(warning_style, "stale".to_owned()));
+        suffix_spans.push(Span::new(muted_style, sep.to_owned()));
+        suffix_spans.push(Span::new(warning_style, "stale".to_owned()));
     }
 
+    if let Some(max_cols) = max_cols {
+        let root_width = grapheme_width(&root_text);
+        let suffix_width: usize = suffix_spans
+            .iter()
+            .map(|span| grapheme_width(&span.text))
+            .sum();
+        if root_width.saturating_add(suffix_width) > max_cols
+            && max_cols >= suffix_width.saturating_add(MIN_TRUNCATED_PATH_COLS)
+        {
+            root_text = truncate_path_start(&root_text, max_cols - suffix_width, glyphs);
+        }
+    }
+
+    let mut spans = Vec::with_capacity(1 + suffix_spans.len());
+    spans.push(Span::new(focus_style, root_text));
+    spans.extend(suffix_spans);
     spans
 }
 
@@ -821,7 +839,13 @@ mod tests {
         assert!(!output.contains('\x1b'));
 
         let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines[0], "/tmp/project · allocated · sort: size · depth 3");
+        assert_eq!(
+            lines[0],
+            format!(
+                "{} · allocated · sort: size · depth 3",
+                display_path(&tree.root_display_path, Glyphs::Utf8)
+            )
+        );
         // 1000 B (6 cols), 100%, 12-char bar
         assert_eq!(lines[1], "1000 B  100%  ████████████  📂 project/");
         // 800 B -> 80% -> 76.8 -> 77 eighths = 9 full + 5/8 (▋) + 2 empty
@@ -853,7 +877,13 @@ mod tests {
         );
         assert!(auto_out.is_ascii());
         let lines: Vec<&str> = auto_out.lines().collect();
-        assert_eq!(lines[0], "/tmp/project | allocated | sort: size | depth 3");
+        assert_eq!(
+            lines[0],
+            format!(
+                "{} | allocated | sort: size | depth 3",
+                display_path(&tree.root_display_path, Glyphs::Ascii)
+            )
+        );
         assert_eq!(lines[1], "1000 B  100%  ############  project/");
         assert_eq!(lines[2], " 800 B   80%  ##########--  |-- src/");
         assert_eq!(lines[3], " 600 B   60%  #######-----  |   |-- main.rs");
@@ -877,7 +907,34 @@ mod tests {
         assert!(always_lines[3].ends_with("[C] main.rs"));
         assert!(always_lines[4].ends_with("[D] nested/"));
         assert!(always_lines[6].ends_with("[T] README.md"));
-        assert!(always_lines[7].ends_with("[L] latest@"));
+        assert!(always_lines[7].ends_with("[L] latest"));
+        assert!(!always_lines[7].ends_with('@'));
+
+        // Never in ASCII mode omits tags and appends @ to symlinks
+        let never_ascii = render_tree(
+            &tree,
+            RenderOptions {
+                glyphs: Glyphs::Ascii,
+                icons: IconMode::Never,
+                ..RenderOptions::default()
+            },
+        );
+        assert!(never_ascii.is_ascii());
+        let never_ascii_lines: Vec<&str> = never_ascii.lines().collect();
+        assert!(never_ascii_lines[7].ends_with("`-- latest@"));
+
+        // Always in UTF-8 mode uses 🔗 without redundant @
+        let always_utf8 = render_tree(
+            &tree,
+            RenderOptions {
+                glyphs: Glyphs::Utf8,
+                icons: IconMode::Always,
+                ..RenderOptions::default()
+            },
+        );
+        let always_utf8_lines: Vec<&str> = always_utf8.lines().collect();
+        assert!(always_utf8_lines[7].ends_with("└── 🔗 latest"));
+        assert!(!always_utf8_lines[7].ends_with('@'));
 
         // Never in UTF-8 mode omits icons and appends @ to symlinks
         let never_utf8 = render_tree(
@@ -1438,8 +1495,9 @@ mod tests {
         );
         assert!(!utf8.contains('\x1b'));
         let lines: Vec<&str> = utf8.lines().collect();
-        // Root '/' does not get a double trailing slash '//'
-        assert!(lines[1].ends_with("📂 /"), "got: {:?}", lines[1]);
+        // Root path does not get a duplicate trailing separator
+        let expected_root = format!("📂 {}", std::path::MAIN_SEPARATOR);
+        assert!(lines[1].ends_with(&expected_root), "got: {:?}", lines[1]);
         // Hostile filename controls are visibly escaped and never break into extra lines
         assert_eq!(lines.len(), 4);
         assert!(lines[2].contains(r"bad\n\x1b[31m\u{202e}"));
@@ -1563,6 +1621,286 @@ mod tests {
         ];
         for (sort, expected) in cases {
             assert_eq!(sort_label(sort), expected);
+        }
+    }
+
+    #[test]
+    fn tty_header_truncates_long_root_path_before_clipping_metadata() {
+        let long_root = PathBuf::from(
+            "/workspace/organization/repositories/zdirstat/worktrees/terminal_file_icons",
+        );
+        let root = make_entry(
+            1,
+            None,
+            long_root.to_str().unwrap(),
+            EntryKind::Directory,
+            known(0, 0),
+            known(1000, 1000),
+        );
+        let tree = BoundedTree {
+            root: root.clone(),
+            root_display_path: long_root.clone(),
+            requested_metric: ByteMetric::Allocated,
+            effective_metric: ByteMetric::Allocated,
+            sort: TreeSort::Size,
+            max_depth: 3,
+            limit: 20,
+            lines: vec![TreeLine {
+                depth: 0,
+                ancestors_continue: vec![],
+                is_last: true,
+                kind: TreeLineKind::Entry {
+                    entry: root,
+                    display_path: long_root.clone(),
+                    expanded: true,
+                },
+            }],
+        };
+
+        for (glyphs, expected_prefix, expected_suffix) in [
+            (Glyphs::Utf8, "…", " · allocated · sort: size · depth 3"),
+            (Glyphs::Ascii, "...", " | allocated | sort: size | depth 3"),
+        ] {
+            let output = render_tree(
+                &tree,
+                RenderOptions {
+                    glyphs,
+                    width: Some(80),
+                    is_tty: true,
+                    ..RenderOptions::default()
+                },
+            );
+            if glyphs == Glyphs::Ascii {
+                assert!(output.is_ascii());
+            }
+            let header = output.lines().next().unwrap();
+            assert!(
+                grapheme_width(header) <= 79,
+                "header exceeded 79 cols ({} cols): {header:?}",
+                grapheme_width(header)
+            );
+            assert!(
+                header.starts_with(expected_prefix),
+                "expected left-truncated path with {expected_prefix:?}, got: {header:?}"
+            );
+            assert!(
+                header.ends_with(expected_suffix),
+                "expected intact metadata suffix {expected_suffix:?}, got: {header:?}"
+            );
+            assert!(
+                header.contains("terminal_file_icons"),
+                "expected trailing path component preserved, got: {header:?}"
+            );
+
+            // Piped output keeps the full untruncated root path and suffix.
+            let piped = render_tree(
+                &tree,
+                RenderOptions {
+                    glyphs,
+                    width: Some(80),
+                    is_tty: false,
+                    ..RenderOptions::default()
+                },
+            );
+            let piped_header = piped.lines().next().unwrap();
+            assert_eq!(
+                piped_header,
+                format!("{}{expected_suffix}", display_path(&long_root, glyphs))
+            );
+        }
+
+        // Partial coverage metadata also stays intact on 80-col TTY when room remains for path.
+        let mut partial_tree = tree.clone();
+        partial_tree.root.coverage = Coverage::Partial;
+        let partial_out = render_tree(
+            &partial_tree,
+            RenderOptions {
+                glyphs: Glyphs::Utf8,
+                width: Some(80),
+                is_tty: true,
+                ..RenderOptions::default()
+            },
+        );
+        let partial_header = partial_out.lines().next().unwrap();
+        assert!(grapheme_width(partial_header) <= 79);
+        assert!(partial_header.starts_with('…'));
+        assert!(
+            partial_header.ends_with(" · allocated · sort: size · depth 3 · partial coverage"),
+            "got: {partial_header:?}"
+        );
+
+        // Very narrow TTY (< suffix + 6 cols) falls back to clipping the whole header cleanly.
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        for (glyphs, expected_marker) in [(Glyphs::Utf8, "…"), (Glyphs::Ascii, "...")] {
+            let narrow = render_tree_styled(
+                &tree,
+                RenderOptions {
+                    glyphs,
+                    width: Some(30),
+                    is_tty: true,
+                    ..RenderOptions::default()
+                },
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            );
+            let header = narrow.lines().next().unwrap();
+            let stripped = strip_ansi(header);
+            assert!(
+                grapheme_width(&stripped) <= 29,
+                "narrow header exceeded 29 cols: {stripped:?}"
+            );
+            assert!(
+                stripped.ends_with(expected_marker),
+                "expected whole-header clipping suffix {expected_marker:?}, got: {stripped:?}"
+            );
+            if let Some(last_esc) = header.rfind("\x1b[") {
+                assert!(
+                    header[last_esc..].starts_with("\x1b[0m"),
+                    "unclosed ANSI escape in clipped header: {header:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_paths_and_directory_trailing_separator_handling() {
+        #[cfg(unix)]
+        {
+            let root = make_entry(
+                1,
+                None,
+                "/",
+                EntryKind::Directory,
+                known(0, 0),
+                known(100, 100),
+            );
+            let backslash_dir = make_entry(
+                2,
+                Some(1),
+                r"/trailing\",
+                EntryKind::Directory,
+                known(0, 0),
+                known(100, 100),
+            );
+            let tree = BoundedTree {
+                root: root.clone(),
+                root_display_path: PathBuf::from("/"),
+                requested_metric: ByteMetric::Allocated,
+                effective_metric: ByteMetric::Allocated,
+                sort: TreeSort::Size,
+                max_depth: 1,
+                limit: 10,
+                lines: vec![
+                    TreeLine {
+                        depth: 0,
+                        ancestors_continue: vec![],
+                        is_last: true,
+                        kind: TreeLineKind::Entry {
+                            entry: root,
+                            display_path: PathBuf::from("/"),
+                            expanded: true,
+                        },
+                    },
+                    TreeLine {
+                        depth: 1,
+                        ancestors_continue: vec![],
+                        is_last: true,
+                        kind: TreeLineKind::Entry {
+                            entry: backslash_dir,
+                            display_path: PathBuf::from(r"/trailing\"),
+                            expanded: false,
+                        },
+                    },
+                ],
+            };
+            let output = render_tree(&tree, RenderOptions::default());
+            let lines: Vec<&str> = output.lines().collect();
+            assert_eq!(lines[0], "/ · allocated · sort: size · depth 1");
+            assert!(lines[1].ends_with("📂 /"), "got: {:?}", lines[1]);
+            assert!(!lines[1].ends_with("//"), "got: {:?}", lines[1]);
+            // Unix directory whose basename literally ends in '\' is escaped to '\\' and still gets '/'.
+            assert!(
+                lines[2].ends_with(r"└── 📁 trailing\\/"),
+                "got: {:?}",
+                lines[2]
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            for root_str in [r"C:\", r"\\?\C:\"] {
+                let root = make_entry(
+                    1,
+                    None,
+                    root_str,
+                    EntryKind::Directory,
+                    known(0, 0),
+                    known(100, 100),
+                );
+                let child = make_entry(
+                    2,
+                    Some(1),
+                    r"C:\Users",
+                    EntryKind::Directory,
+                    known(0, 0),
+                    known(100, 100),
+                );
+                let tree = BoundedTree {
+                    root: root.clone(),
+                    root_display_path: PathBuf::from(root_str),
+                    requested_metric: ByteMetric::Allocated,
+                    effective_metric: ByteMetric::Allocated,
+                    sort: TreeSort::Size,
+                    max_depth: 1,
+                    limit: 10,
+                    lines: vec![
+                        TreeLine {
+                            depth: 0,
+                            ancestors_continue: vec![],
+                            is_last: true,
+                            kind: TreeLineKind::Entry {
+                                entry: root,
+                                display_path: PathBuf::from(root_str),
+                                expanded: true,
+                            },
+                        },
+                        TreeLine {
+                            depth: 1,
+                            ancestors_continue: vec![],
+                            is_last: true,
+                            kind: TreeLineKind::Entry {
+                                entry: child,
+                                display_path: PathBuf::from(r"C:\Users"),
+                                expanded: false,
+                            },
+                        },
+                    ],
+                };
+                let output = render_tree(&tree, RenderOptions::default());
+                let lines: Vec<&str> = output.lines().collect();
+                assert_eq!(
+                    lines[0], r"C:\ · allocated · sort: size · depth 1",
+                    "root_str={root_str:?}"
+                );
+                assert!(
+                    lines[1].ends_with(r"📂 C:\"),
+                    "root_str={root_str:?} got: {:?}",
+                    lines[1]
+                );
+                assert!(
+                    !lines[1].ends_with(r"\/"),
+                    "root_str={root_str:?} got: {:?}",
+                    lines[1]
+                );
+                assert!(
+                    lines[2].ends_with("└── 📁 Users/"),
+                    "root_str={root_str:?} got: {:?}",
+                    lines[2]
+                );
+            }
         }
     }
 }
