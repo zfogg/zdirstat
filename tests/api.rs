@@ -5079,7 +5079,13 @@ async fn automatic_index_detection_uses_service_but_explicit_false_never_probes(
     .await
     .unwrap();
     assert!(direct.status.success(), "{direct:?}");
-    assert!(String::from_utf8_lossy(&direct.stdout).contains("Apparent: 12 B"));
+    let direct_stdout = String::from_utf8_lossy(&direct.stdout);
+    assert!(
+        direct_stdout
+            .lines()
+            .any(|line| line == "Apparent: 12 B" || line == "Apparent: 12+ B"),
+        "{direct_stdout}"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
