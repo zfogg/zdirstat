@@ -108,4 +108,8 @@ impl FrameSource for TerminalMapSource {
     fn size_style(&self, color: super::colors::SizeColor) -> Option<Style> {
         Some(self.palette.size_ratatui(color))
     }
+
+    fn palette(&self) -> Option<TerminalPalette> {
+        Some(self.palette)
+    }
 }

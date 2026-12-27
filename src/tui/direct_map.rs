@@ -28,7 +28,7 @@ use crate::{
 
 use super::direct_totals::DirectReadTotals;
 
-fn index_error(error: api::Error) -> index::Error {
+pub(super) fn index_error(error: api::Error) -> index::Error {
     let kind = match &error {
         api::Error::Cancelled => io::ErrorKind::Interrupted,
         api::Error::Transport(error) => error.kind(),
@@ -39,7 +39,7 @@ fn index_error(error: api::Error) -> index::Error {
 
 /// A replay is complete only if it visits every page and verifies the source
 /// generation before and after the read. Implementations must run off the UI thread.
-trait DirectoryReplay {
+pub(super) trait DirectoryReplay {
     fn visit(
         &self,
         handle: &api::DirectDirectoryHandle,
@@ -49,12 +49,12 @@ trait DirectoryReplay {
     ) -> Result<(), index::Error>;
 }
 
-struct ClientReplay<'a> {
+pub(super) struct ClientReplay<'a> {
     client: &'a api::Client,
     runtime: &'a tokio::runtime::Runtime,
 }
 
-async fn cancellable<T>(
+pub(super) async fn cancellable<T>(
     cancel: &dyn Fn() -> bool,
     future: impl Future<Output = Result<T, api::Error>>,
 ) -> Result<T, api::Error> {
@@ -124,7 +124,7 @@ impl DirectoryReplay for ClientReplay<'_> {
     }
 }
 
-struct DirectMapSource<'a, R> {
+pub(super) struct DirectMapSource<'a, R> {
     totals: &'a DirectReadTotals,
     handle: api::DirectDirectoryHandle,
     generation: (u64, u64),
@@ -132,7 +132,7 @@ struct DirectMapSource<'a, R> {
 }
 
 impl<'a> DirectMapSource<'a, ClientReplay<'a>> {
-    fn new(
+    pub(super) fn new(
         totals: &'a DirectReadTotals,
         handle: api::DirectDirectoryHandle,
         client: &'a api::Client,
@@ -146,6 +146,23 @@ impl<'a> DirectMapSource<'a, ClientReplay<'a>> {
             generation,
             replay: ClientReplay { client, runtime },
         })
+    }
+}
+
+#[cfg(test)]
+impl<'a, R> DirectMapSource<'a, R> {
+    pub(super) fn with_replay(
+        totals: &'a DirectReadTotals,
+        handle: api::DirectDirectoryHandle,
+        generation: (u64, u64),
+        replay: R,
+    ) -> Self {
+        Self {
+            totals,
+            handle,
+            generation,
+            replay,
+        }
     }
 }
 
@@ -199,9 +216,9 @@ pub struct DirectMapOptions {
     pub limits: StagedTreeLimits,
 }
 
-struct MapProgress<'a> {
-    reporter: &'a dyn LoadingReporter,
-    local: bool,
+pub(super) struct MapProgress<'a> {
+    pub(super) reporter: &'a dyn LoadingReporter,
+    pub(super) local: bool,
 }
 impl LoadingReporter for MapProgress<'_> {
     fn is_cancelled(&self) -> bool {
@@ -328,7 +345,7 @@ fn layout_direct_generation(
     Ok(layout)
 }
 
-fn provisional_root(handle: &api::DirectDirectoryHandle) -> IndexedEntry {
+pub(super) fn provisional_root(handle: &api::DirectDirectoryHandle) -> IndexedEntry {
     let unknown = ByteSizes {
         apparent: Bytes::Unknown,
         allocated: Bytes::Unknown,

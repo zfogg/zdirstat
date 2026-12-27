@@ -566,3 +566,88 @@ fn title_tracks_scanned_selection_and_elevation() {
     assert!(screen(&mut app)[0].contains(" (elevated privileges)"));
     assert_eq!(screen(&mut app)[1].trim_end(), "> .");
 }
+
+#[test]
+fn elevated_root_header_preserves_root_label_across_narrow_viewports() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let root = Entry {
+        id: EntryId(1),
+        parent: None,
+        path: Path::new("crowded-fixture").to_path_buf(),
+        kind: EntryKind::Directory,
+        object: None,
+        observed_bytes: ByteSizes {
+            apparent: Bytes::Known(0),
+            allocated: Bytes::Known(0),
+        },
+        subtree_bytes: ByteSizes {
+            apparent: Bytes::Known(0),
+            allocated: Bytes::Known(0),
+        },
+        descendants: Counts {
+            files: 0,
+            directories: 0,
+        },
+        observed_at: Some(now),
+        modified_at: None,
+        created_at: None,
+        coverage: Coverage::Complete,
+        stale: false,
+    };
+    let snapshot = Snapshot::new(
+        EntryId(1),
+        [root],
+        crate::snapshot::SnapshotTimes {
+            started_at: now,
+            finished_at: now,
+            reference_at: now,
+        },
+        crate::snapshot::ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .unwrap();
+    let palette = TerminalPalette {
+        theme: PaletteTheme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut app = MapApp::new(
+        &snapshot,
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    app.elevated = true;
+
+    let render_row0 = |app: &mut MapApp<'_, TerminalMapSource>, width: u16, height: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, 2.0).unwrap())
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..width).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+    };
+
+    // Wide and standard viewports show both the root label and the full elevation notice.
+    let wide = render_row0(&mut app, 120, 40);
+    assert_eq!(
+        wide.trim_end(),
+        "Root crowded-fixture (elevated privileges)"
+    );
+    let standard = render_row0(&mut app, 80, 24);
+    assert_eq!(
+        standard.trim_end(),
+        "Root crowded-fixture (elevated privileges)"
+    );
+
+    // Narrow 40-col split viewport keeps the root basename intact and abbreviates the suffix.
+    let small_split = render_row0(&mut app, 40, 12);
+    assert!(small_split.contains("crowded-fixture"), "{small_split:?}");
+    assert_eq!(small_split.trim_end(), "Root crowded-fixture (!)");
+
+    // Tiny viewport drops the elevation suffix so the root path tail remains visible.
+    let too_small = render_row0(&mut app, 12, 4);
+    assert_eq!(too_small, "Root ...ture");
+
+    // Single-row viewport splits width in half (20 cols for root): fits root without crowding it.
+    let one_row = render_row0(&mut app, 40, 1);
+    assert!(one_row.starts_with("Root crowded-fixture"), "{one_row:?}");
+}

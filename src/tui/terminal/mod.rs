@@ -1955,11 +1955,13 @@ pub(super) fn run_volume(
 pub(super) fn run_query(
     search: SearchPane,
     client: Option<Client>,
-    options: Options,
+    mut options: Options,
     palette: TerminalPalette,
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
+    sync_options_theme(&mut options, palette);
     with_terminal(
         "indexed search",
         "search",
@@ -1998,10 +2000,11 @@ pub fn run(
 /// Open an interactive terminal with the effective Vim preference.
 pub fn run_with_vim(
     snapshot: &Snapshot,
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
     with_terminal("the disk map", "map", options.mouse, |terminal, session| {
         let mut app = MapApp::new(snapshot, options, renderer);
         app.set_vim(vim);
@@ -2660,7 +2663,7 @@ pub fn run_map_configured_at(
 )]
 fn configured_map(
     snapshots: &[Snapshot],
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     config: Config,
     scope: Scope,
@@ -2669,6 +2672,8 @@ fn configured_map(
     automatic: bool,
     local: Option<LocalCleanup>,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
+    sync_options_theme(&mut options, palette);
     let vim = config.open(scope.clone())?.vim_bindings()?;
     with_terminal_appearance(
         "the disk map",
@@ -2939,21 +2944,32 @@ pub fn run_indexed_with_local_files_appearance(
     )
 }
 
+fn sync_options_theme(options: &mut Options, palette: TerminalPalette) {
+    if options.theme != super::Theme::Monochrome {
+        options.theme = if palette.depth == crate::palette::ColorDepth::Monochrome {
+            super::Theme::Monochrome
+        } else {
+            palette.theme.into()
+        };
+    }
+}
+
 fn startup_appearance(
     options: &mut Options,
     renderer: &mut impl FrameSource,
     palette: &mut TerminalPalette,
     appearance: crate::appearance::Appearance,
 ) {
+    options.resolve_for_terminal();
     #[cfg(windows)]
     {
         let theme = appearance.resolve_cli();
-        options.theme = theme.into();
         renderer.set_theme(theme);
         palette.theme = theme;
     }
     #[cfg(not(windows))]
-    let _ = (options, renderer, palette, appearance);
+    let _ = (renderer, appearance);
+    sync_options_theme(options, *palette);
 }
 
 #[expect(
@@ -2968,7 +2984,7 @@ fn run_indexed_inner(
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_roots: Vec<PathBuf>,
-    options: Options,
+    mut options: Options,
     renderer: impl FrameSource,
     config: Config,
     scope: Scope,
@@ -2976,6 +2992,8 @@ fn run_indexed_inner(
     fps: NonZeroU16,
     automatic: bool,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
+    sync_options_theme(&mut options, palette);
     if (local_file_root.is_some()
         || local_cleanup_root.is_some()
         || !trusted_cleanup_roots.is_empty())
@@ -5137,7 +5155,7 @@ fn event_loop_inner<R: FrameSource, B: ratatui::backend::Backend>(
     session: &mut Session,
     reader: &mut Option<MapInput>,
     mut app: Option<MapApp<'_, R>>,
-    options: Options,
+    mut options: Options,
     mut configuration: Option<(Config, Scope, TerminalPalette)>,
     workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
     mut vim: bool,
@@ -7126,6 +7144,7 @@ where
                     if paged_preview_palette != Some(current_palette) || paged_preview_app.is_none()
                     {
                         let mut preview_options = options;
+                        sync_options_theme(&mut preview_options, current_palette);
                         preview_options.read_only = true;
                         paged_preview_app = Some(MapApp::shared(
                             snapshot,
@@ -7476,6 +7495,12 @@ where
         if let Some(theme) = theme {
             if let Some(map) = &mut app {
                 map.set_theme(theme);
+            }
+            if let Some(renderer) = &mut live_renderer {
+                renderer.set_theme(theme);
+            }
+            if options.theme != super::Theme::Monochrome {
+                options.theme = theme.into();
             }
             if let Some((_, _, palette)) = &mut configuration {
                 palette.theme = theme;
@@ -8882,5 +8907,54 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod theme_sync_tests {
+    use super::*;
+    use crate::{
+        appearance::Appearance,
+        palette::{ColorChoice, ColorDepth, Theme as PaletteTheme},
+        tui::Theme,
+    };
+
+    #[test]
+    fn startup_appearance_syncs_light_and_monochrome_options_theme() {
+        let light_palette = TerminalPalette {
+            theme: PaletteTheme::Light,
+            depth: ColorDepth::TrueColor,
+        };
+        let mut options = Options::default();
+        let mut renderer = TerminalMapSource::new(light_palette);
+        let mut palette = light_palette;
+        startup_appearance(
+            &mut options,
+            &mut renderer,
+            &mut palette,
+            Appearance {
+                theme: Some(PaletteTheme::Light),
+                color: ColorChoice::Always,
+            },
+        );
+        assert_eq!(options.theme, Theme::Light);
+        assert_eq!(renderer.palette(), Some(light_palette));
+
+        let mut mono_options = Options {
+            theme: Theme::Monochrome,
+            ..Options::default()
+        };
+        sync_options_theme(&mut mono_options, light_palette);
+        assert_eq!(mono_options.theme, Theme::Monochrome);
+
+        let mut default_with_mono_palette = Options::default();
+        sync_options_theme(
+            &mut default_with_mono_palette,
+            TerminalPalette {
+                theme: PaletteTheme::Light,
+                depth: ColorDepth::Monochrome,
+            },
+        );
+        assert_eq!(default_with_mono_palette.theme, Theme::Monochrome);
     }
 }

@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use crate::file_type::IconStyle;
 use crate::index::Revision;
+use crate::palette::TerminalPalette;
 use crate::snapshot::{ByteMetric, Entry, EntryId, EntryKind, ObjectId};
 use crate::tui::paged_projection::{IdentityChange, MAX_TRACKED};
 use crate::tui::panels::{MarkTarget, PaneIntent};
@@ -1832,8 +1834,19 @@ impl RemoteTreeWidget<'_> {
         buf: &mut ratatui::buffer::Buffer,
         reference: std::time::SystemTime,
     ) {
-        use super::draw::{columns, write, write_time};
-        use crate::map::{Glyphs, escape_label};
+        self.render_with_icons(area, buf, reference, IconStyle::Emoji, None);
+    }
+
+    pub fn render_with_icons(
+        &self,
+        area: ratatui::layout::Rect,
+        buf: &mut ratatui::buffer::Buffer,
+        reference: std::time::SystemTime,
+        icon_style: IconStyle,
+        palette: Option<TerminalPalette>,
+    ) {
+        use super::draw::{columns, paint_row_icon_style, resolve_row_icon, write, write_time};
+        use crate::map::escape_label;
         use crate::util::format::{ByteUnits, format_byte_measure};
         use ratatui::layout::Rect;
         use ratatui::style::Modifier;
@@ -1953,11 +1966,8 @@ impl RemoteTreeWidget<'_> {
                 EntryKind::Directory => '+',
                 _ => ' ',
             };
-            let icon = match (entry.kind, self.glyphs) {
-                (EntryKind::Directory, Glyphs::Utf8) => "📁 ",
-                (EntryKind::Directory, Glyphs::Ascii) => "[D] ",
-                _ => "",
-            };
+            let (icon, icon_space, icon_color) =
+                resolve_row_icon(&entry.path, entry.kind, expanded, self.glyphs, icon_style);
             let label = escape_label(
                 entry.path.file_name().unwrap_or(entry.path.as_os_str()),
                 self.glyphs,
@@ -1965,10 +1975,8 @@ impl RemoteTreeWidget<'_> {
             let indent = depth
                 .saturating_mul(2)
                 .min(usize::from(name.width.saturating_sub(10)) / 2);
-            let title = format!(
-                "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{label}",
-                ""
-            );
+            let prefix = format!("{cursor}{mark}{highlight} {:indent$}{branch} ", "");
+            let title = format!("{prefix}{icon}{icon_space}{label}");
             let mut style = if marked {
                 self.base.add_modifier(Modifier::REVERSED)
             } else if selected && self.focused {
@@ -1989,6 +1997,9 @@ impl RemoteTreeWidget<'_> {
             write_time(buf, modified, entry.modified_at, reference, style);
             write_time(buf, created, entry.created_at, reference, style);
             buf.set_style(row_area, style);
+            if !(selected && self.focused) && !marked {
+                paint_row_icon_style(buf, name, &prefix, icon, icon_color, self.base, palette);
+            }
         }
     }
 }

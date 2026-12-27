@@ -852,6 +852,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         colors.panel = self.style(StyleRole::Panel, colors.panel);
         if colors.panel.fg == Some(Color::Reset) && colors.panel.bg == Some(Color::Reset) {
             colors.theme = Theme::Monochrome;
+        } else if let Some(palette) = self.renderer.palette() {
+            colors.theme = palette.theme.into();
         }
         colors.focus = self
             .style(StyleRole::Focus, colors.focus)
@@ -902,14 +904,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .indexed_roots
             .unwrap_or((self.root_index, self.local_roots.len()));
         let multiple = root_count > 1;
-        let mut root_label = if multiple && root.id == self.snapshot.root().id {
+        let root_label = if multiple && root.id == self.snapshot.root().id {
             format!("[{} selected]", root_count)
         } else {
             root_path.clone()
         };
-        if self.elevated {
-            root_label.push_str(" (elevated privileges)");
-        }
         if area.height == 1 {
             let (root_area, active_area) = if area.width >= 12 {
                 let half = area.width / 2;
@@ -920,12 +919,26 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             } else {
                 (Rect::default(), area)
             };
-            path_header(buf, root_area, "Root ", &root_label, colors.base);
+            root_header(
+                buf,
+                root_area,
+                "Root ",
+                &root_label,
+                self.elevated,
+                colors.base,
+            );
             path_header(buf, active_area, selected, &path, colors.focus);
             self.painted = painted;
             return Ok(());
         }
-        path_header(buf, row(area, 0), "Root ", &root_label, colors.base);
+        root_header(
+            buf,
+            row(area, 0),
+            "Root ",
+            &root_label,
+            self.elevated,
+            colors.base,
+        );
         path_header(buf, row(area, 1), selected, &path, colors.focus);
         let mut header_row = 2;
         if multiple && header_row < regions.header {
@@ -1079,6 +1092,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 &mut painted,
             );
         } else {
+            let icon_style = self.options.resolved_icon_style();
+            let icon_palette = if colors.theme == Theme::Monochrome {
+                palette_for_colors(colors)
+            } else {
+                self.renderer
+                    .palette()
+                    .unwrap_or_else(|| palette_for_colors(colors))
+            };
             self.draw_map(buf, &regions, colors, &mut painted);
             if let Some(tree) = &self.remote_tree
                 && !regions.tree.is_empty()
@@ -1117,7 +1138,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         ));
                     }
                 }
-                widget.render_at(regions.tree, buf, reference);
+                widget.render_with_icons(
+                    regions.tree,
+                    buf,
+                    reference,
+                    icon_style,
+                    Some(icon_palette),
+                );
             } else if !self.indexed_page
                 && let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
@@ -1155,7 +1182,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         row.entry.id,
                     ));
                 }
-                widget.render_at(regions.tree, buf, reference);
+                widget.render_with_icons(
+                    regions.tree,
+                    buf,
+                    reference,
+                    icon_style,
+                    Some(icon_palette),
+                );
             }
             if !regions.details.is_empty() {
                 buf.set_style(regions.details, colors.panel);
@@ -1215,7 +1248,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let key_style = if colors.theme == Theme::Monochrome {
             Style::new()
         } else {
-            Style::new().fg(super::colors::help_accent(self.options.theme))
+            Style::new().fg(super::colors::help_accent(colors.theme))
         };
         self.help.set_key_style(key_style);
         let help_area = Rect::new(
@@ -1229,13 +1262,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
+            let nerd_font = self.options.resolved_icon_style() == crate::file_type::IconStyle::Nerd;
             panel.draw(
                 frame,
                 regions.types,
                 TypePaint {
                     focused: self.panels.focus() == Pane::Types,
                     glyphs: self.options.glyphs,
-                    nerd_font: false,
+                    nerd_font,
                     panel: colors.panel,
                     focus: colors.focus,
                 },
@@ -1992,6 +2026,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 }
 
+fn palette_for_colors(colors: Colors) -> crate::palette::TerminalPalette {
+    let mut palette = super::colors::fallback_palette(colors.theme);
+    if palette.depth != crate::palette::ColorDepth::Monochrome {
+        palette.depth = match colors.panel.fg {
+            Some(Color::Rgb(..)) => crate::palette::ColorDepth::TrueColor,
+            Some(Color::Indexed(_)) => crate::palette::ColorDepth::Ansi256,
+            Some(Color::Reset) => crate::palette::ColorDepth::Monochrome,
+            Some(_) => crate::palette::ColorDepth::Ansi16,
+            None => palette.depth,
+        };
+    }
+    palette
+}
+
 fn accent_style(base: Style, theme: Theme) -> Style {
     match theme {
         Theme::Monochrome => base,
@@ -2436,6 +2484,39 @@ fn text(buf: &mut Buffer, area: Rect, value: impl Into<Line<'static>>, style: St
     value.into().style(style).render(area, buf);
 }
 
+const ELEVATED_PRIVILEGES_SUFFIX: &str = " (elevated privileges)";
+const COMPACT_ELEVATED_SUFFIX: &str = " (!)";
+
+fn root_header(
+    buf: &mut Buffer,
+    area: Rect,
+    prefix: &str,
+    root_label: &str,
+    elevated: bool,
+    style: Style,
+) {
+    if area.is_empty() {
+        return;
+    }
+    if elevated {
+        let available = usize::from(area.width);
+        let base_width = prefix.len() + Line::from(root_label).width();
+        for suffix in [ELEVATED_PRIVILEGES_SUFFIX, COMPACT_ELEVATED_SUFFIX] {
+            if base_width + suffix.len() <= available {
+                Line::from(vec![
+                    Span::raw(prefix),
+                    Span::raw(root_label),
+                    Span::raw(suffix),
+                ])
+                .style(style)
+                .render(area, buf);
+                return;
+            }
+        }
+    }
+    path_header(buf, area, prefix, root_label, style);
+}
+
 pub(super) fn path_header(buf: &mut Buffer, area: Rect, prefix: &str, path: &str, style: Style) {
     if area.is_empty() {
         return;
@@ -2581,6 +2662,42 @@ mod tests {
         assert_eq!(
             display_path(Path::new("/root/sub\\name\u{1b}"), Glyphs::Utf8),
             r"/root/sub\\name\x1b"
+        );
+    }
+
+    #[test]
+    fn root_header_uses_display_width_for_elevated_suffix() {
+        let render = |width: u16, label: &str, elevated: bool| {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(area);
+            root_header(&mut buf, area, "Root ", label, elevated, Style::default());
+            let mut rendered = String::new();
+            let mut x = 0;
+            while x < width {
+                let symbol = buf[(x, 0)].symbol();
+                rendered.push_str(symbol);
+                x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+            rendered
+        };
+        // "日本語フォルダ" is 7 chars / 14 display columns (+ 5 for "Root " = 19 cols).
+        // 41 cols fits full suffix (19 + 22 = 41); 40 cols switches to compact " (!)".
+        assert_eq!(
+            render(41, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ (elevated privileges)"
+        );
+        assert_eq!(
+            render(40, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ (!)"
+        );
+        // 22 cols cannot fit " (!)" (19 + 4 = 23), so it keeps the full label without suffix.
+        assert_eq!(
+            render(22, "日本語フォルダ", true).trim_end(),
+            "Root 日本語フォルダ"
+        );
+        assert_eq!(
+            render(41, "日本語フォルダ", false).trim_end(),
+            "Root 日本語フォルダ"
         );
     }
 }

@@ -903,10 +903,15 @@ fn multiple_roots_show_selected_path_and_keep_independent_navigation() {
     let area = Rect::new(0, 0, 80, 24);
     let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     let mut app = MapApp::from_roots(&roots, Options::default(), fixture).unwrap();
+    let expected_root = if zdirstat::util::elevation::is_elevated().unwrap_or(false) {
+        "Root [3 selected] (elevated privileges)"
+    } else {
+        "Root [3 selected]"
+    };
     for (index, root) in roots.iter().enumerate() {
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
-        assert_eq!(line(buf, 0).trim_end(), "Root [3 selected]");
+        assert_eq!(line(buf, 0).trim_end(), expected_root);
         assert_eq!(
             line(buf, 1).trim_end(),
             format!("> {}", root.root().path.display())

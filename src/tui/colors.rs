@@ -211,6 +211,28 @@ impl TerminalPalette {
             .fg(pair.ink.ratatui(self.depth))
             .bg(pair.fill.ratatui(self.depth))
     }
+
+    /// Foreground-only semantic icon color (no background, no bold/underline).
+    pub fn icon_anstyle(self, color: crate::file_type::IconColor) -> anstyle::Style {
+        if self.depth == ColorDepth::Monochrome {
+            return anstyle::Style::new();
+        }
+        let Some(token) = self.theme.icon_token(color) else {
+            return anstyle::Style::new();
+        };
+        anstyle::Style::new().fg_color(Some(token.anstyle(self.depth)))
+    }
+
+    /// Foreground-only semantic icon color for Ratatui widgets (preserves row background).
+    pub fn icon_ratatui(self, color: crate::file_type::IconColor) -> Style {
+        if self.depth == ColorDepth::Monochrome {
+            return Style::new();
+        }
+        let Some(token) = self.theme.icon_token(color) else {
+            return Style::new();
+        };
+        Style::new().fg(token.ratatui(self.depth))
+    }
     /// Apply the already-resolved policy to an ANSI text stream. Native Windows fallback is
     /// handled by anstream. Callers still need to escape control characters in path labels.
     pub fn stream<S: RawStream>(self, stream: S, choice: ColorChoice) -> AutoStream<S> {
@@ -274,6 +296,34 @@ impl TerminalPalette {
 }
 
 impl Theme {
+    fn icon_token(self, color: crate::file_type::IconColor) -> Option<Token> {
+        use crate::file_type::IconColor as I;
+        use AnsiColor as A;
+
+        let tok = match (self, color) {
+            (_, I::Default) => return None,
+            (Self::Dark, I::Blue) => token(0x79b8ff, 111, A::BrightBlue),
+            (Self::Dark, I::Cyan) => token(0x56d4dd, 80, A::BrightCyan),
+            (Self::Dark, I::Green) => token(0x85e89d, 114, A::BrightGreen),
+            (Self::Dark, I::Yellow) => token(0xffea7f, 222, A::BrightYellow),
+            (Self::Dark, I::Orange) => token(0xffab70, 215, A::Yellow),
+            (Self::Dark, I::Red) => token(0xf97583, 210, A::BrightRed),
+            (Self::Dark, I::Magenta) => token(0xe69cf7, 177, A::BrightMagenta),
+            (Self::Dark, I::Purple) => token(0xb392f0, 141, A::Magenta),
+            (Self::Dark, I::Gray) => token(0x959da5, 247, A::White),
+            (Self::Light, I::Blue) => token(0x0950b0, 25, A::Blue),
+            (Self::Light, I::Cyan) => token(0x0b6b78, 24, A::Cyan),
+            (Self::Light, I::Green) => token(0x17692c, 22, A::Green),
+            (Self::Light, I::Yellow) => token(0x7a5200, 58, A::Yellow),
+            (Self::Light, I::Orange) => token(0x9a3e00, 94, A::Red),
+            (Self::Light, I::Red) => token(0xb01e2b, 124, A::Red),
+            (Self::Light, I::Magenta) => token(0x8a247c, 90, A::Magenta),
+            (Self::Light, I::Purple) => token(0x5a32a3, 55, A::Magenta),
+            (Self::Light, I::Gray) => token(0x4f5b6b, 240, A::BrightBlack),
+        };
+        Some(tok)
+    }
+
     fn size_pair(self, color: SizeColor) -> Pair {
         use AnsiColor as A;
         let (ink, fill) = match self {

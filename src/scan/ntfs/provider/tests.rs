@@ -1,5 +1,7 @@
 //! Unit tests for NTFS provider root identity and scanning.
+#[cfg(any(windows, target_os = "linux"))]
 use super::identity::*;
+#[cfg(any(windows, target_os = "linux"))]
 use super::*;
 
 #[cfg(all(test, windows))]

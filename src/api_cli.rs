@@ -88,22 +88,56 @@ fn path_arg(name: &'static str) -> Arg {
         .value_parser(PathBufValueParser::new())
 }
 
-pub(super) fn indexed_args() -> [Arg; 6] {
+pub(crate) fn indexed_args() -> [Arg; 6] {
+    indexed_args_inner(true)
+}
+
+pub(crate) fn subcommand_indexed_args() -> [Arg; 6] {
+    indexed_args_inner(false)
+}
+
+pub(crate) fn index_file_arg() -> Arg {
+    Arg::new("index-file")
+        .long("index-file")
+        .value_name("DB")
+        .value_parser(PathBufValueParser::new())
+        .help("Read an existing local index database")
+}
+
+pub(crate) fn refresh_index_arg(conflicts_with_root_views: bool) -> Arg {
+    let arg = Arg::new("refresh-index")
+        .long("refresh-index")
+        .action(ArgAction::SetTrue)
+        .requires("indexed")
+        .help("Force a full refresh before using indexed data");
+    if conflicts_with_root_views {
+        arg.conflicts_with_all(["view", "volumes"])
+    } else {
+        arg
+    }
+}
+
+fn indexed_args_inner(conflicts_with_volumes: bool) -> [Arg; 6] {
+    let mut indexed = Arg::new("indexed")
+        .long("indexed")
+        .value_name("true|false")
+        .value_parser(clap_builder::value_parser!(bool))
+        .num_args(0..=1)
+        .require_equals(true)
+        .default_missing_value("true")
+        .help("Use the service index and request catch-up; false forces an in-process scan");
+    let mut server = Arg::new("server")
+        .long("server")
+        .value_name("HOST_OR_URL")
+        .conflicts_with_all(["endpoint", "index-file"])
+        .help("Use the index server at this host or HTTP(S) origin");
+    if conflicts_with_volumes {
+        indexed = indexed.conflicts_with("volumes");
+        server = server.conflicts_with("volumes");
+    }
     [
-        Arg::new("indexed")
-            .long("indexed")
-            .value_name("true|false")
-            .value_parser(clap_builder::value_parser!(bool))
-            .num_args(0..=1)
-            .require_equals(true)
-            .default_missing_value("true")
-            .conflicts_with("volumes")
-            .help("Use the service index and request catch-up; false forces an in-process scan"),
-        Arg::new("server")
-            .long("server")
-            .value_name("HOST_OR_URL")
-            .conflicts_with_all(["endpoint", "index-file", "volumes"])
-            .help("Use the index server at this host or HTTP(S) origin"),
+        indexed,
+        server,
         Arg::new("endpoint")
             .long("endpoint")
             .value_name("URL")
@@ -507,12 +541,12 @@ impl Interrupt {
     }
 }
 
-pub(super) fn runtime() -> io::Result<Runtime> {
+pub(crate) fn runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 
 /// Probe the configured service without delaying local scans indefinitely.
-pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Path) -> bool {
+pub(crate) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Path) -> bool {
     let Ok(client) = client(config, args) else {
         return false;
     };
@@ -546,7 +580,7 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
 
 /// Discovery is bounded and read-only. Older servers without the direct API
 /// continue through the regular indexed path.
-pub(super) fn direct_service_supports(client: &Client, root: &Path) -> bool {
+pub(crate) fn direct_service_supports(client: &Client, root: &Path) -> bool {
     runtime().is_ok_and(|runtime| {
         runtime.block_on(async {
             matches!(
@@ -561,7 +595,7 @@ pub(super) fn direct_service_supports(client: &Client, root: &Path) -> bool {
     })
 }
 
-pub(super) fn configured_walk_supports(client: &Client, root: &Path) -> Result<bool, FrameError> {
+pub(crate) fn configured_walk_supports(client: &Client, root: &Path) -> Result<bool, FrameError> {
     Ok(runtime()?
         .block_on(client.configured_refresh_scope(root))?
         .is_some())
@@ -859,7 +893,7 @@ pub(super) fn try_cached_view(
     }
 }
 
-pub(super) fn open(
+pub(crate) fn open(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
@@ -1212,7 +1246,7 @@ fn start_catch_up(client: Client, root: PathBuf) -> Option<CatchUp> {
     }
 }
 
-pub(super) struct CatchUp {
+pub(crate) struct CatchUp {
     worker: thread::JoinHandle<Result<RefreshReply, String>>,
     root: PathBuf,
 }
@@ -1234,7 +1268,7 @@ impl CatchUp {
         Ok(Self { worker, root })
     }
 
-    pub(super) fn finish(self) {
+    pub(crate) fn finish(self) {
         let Self { worker, root } = self;
         match worker.join() {
             Ok(Ok(RefreshReply::Busy)) => crate::process_log::diagnostic(format_args!(
@@ -1251,7 +1285,7 @@ impl CatchUp {
     }
 }
 
-pub(super) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
+pub(crate) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
     config.api_client(
         ClientOverrides {
             endpoint: args.get_one::<String>("endpoint").cloned().or_else(|| {
@@ -1291,7 +1325,7 @@ fn server_endpoint(server: &str) -> String {
 }
 
 /// Fetch only the committed snapshot; never request scan admission or catch-up.
-pub(super) fn open_existing(
+pub(crate) fn open_existing(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
@@ -1571,7 +1605,7 @@ fn finish_scoped_snapshot(
     Ok(snapshot)
 }
 
-pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
+pub(crate) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
     if let Some(path) = args.get_one::<PathBuf>("index-file") {
         return Ok(crate::local_input::expand_home(path)?);
     }
@@ -1581,7 +1615,7 @@ pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
 /// A named index is authoritative. Otherwise prefer an existing indexed
 /// scope, and use a local MFT reader only when MFT mode was selected and the
 /// default database has no matching scope. Database errors remain errors.
-pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool, FrameError> {
+pub(crate) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool, FrameError> {
     if args.get_one::<PathBuf>("index-file").is_some() {
         return Ok(false);
     }
@@ -1620,7 +1654,7 @@ fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError>
 }
 
 /// Scan and commit under the same writer lease used by the local service.
-pub(super) fn open_local_refreshed(
+pub(crate) fn open_local_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
@@ -1632,9 +1666,7 @@ pub(super) fn open_local_refreshed(
         .unwrap_or_else(|| Path::new("."));
     let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
+    let unicode = progress_unicode(args);
     let mut progress = crate::local_input::ScanProgress::new(true, unicode);
     let ntfs_mft = crate::resolve_scan_method_mft(args, &root);
     let update = index.scan_with_method(&root, ntfs_mft, |event| {
@@ -1649,7 +1681,7 @@ pub(super) fn open_local_refreshed(
     require_refreshed_entries(snapshot)
 }
 
-pub(super) fn open_server_refreshed(
+pub(crate) fn open_server_refreshed(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
@@ -1804,7 +1836,7 @@ fn open_local_existing(args: &ArgMatches, requested: &Path) -> Result<Snapshot, 
     open_local_existing_with_preview(args, requested, None, None)
 }
 
-pub(super) fn open_local_existing_with_preview(
+pub(crate) fn open_local_existing_with_preview(
     args: &ArgMatches,
     requested: &Path,
     preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
@@ -1839,7 +1871,7 @@ pub(super) fn open_local_existing_with_preview(
     }
 }
 
-pub(super) fn loading(
+pub(crate) fn loading(
     args: &ArgMatches,
     kind: zdirstat::loading::LoadingKind,
 ) -> (
@@ -1849,7 +1881,7 @@ pub(super) fn loading(
     loading_with_cancellation(args, kind, None)
 }
 
-pub(super) fn loading_with_cancellation(
+pub(crate) fn loading_with_cancellation(
     args: &ArgMatches,
     kind: zdirstat::loading::LoadingKind,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1861,11 +1893,31 @@ pub(super) fn loading_with_cancellation(
         Some(cancelled) => zdirstat::loading::LoadingTracker::with_cancellation(kind, cancelled),
         None => zdirstat::loading::LoadingTracker::new(kind),
     });
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
+    let unicode = progress_unicode(args);
     let animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     (tracker, animation)
+}
+
+fn progress_unicode(args: &ArgMatches) -> bool {
+    use std::io::IsTerminal;
+
+    progress_unicode_for(
+        args,
+        io::stderr().is_terminal(),
+        zdirstat::util::terminal::supports_utf8(),
+    )
+}
+
+fn progress_unicode_for(args: &ArgMatches, is_tty: bool, supports_utf8: bool) -> bool {
+    let explicit = args
+        .try_get_one::<String>("glyphs")
+        .ok()
+        .flatten()
+        .map(String::as_str);
+    let is_default = explicit.is_none()
+        || args.value_source("glyphs") == Some(clap_builder::parser::ValueSource::DefaultValue);
+    crate::resolve_glyphs(explicit, is_default, is_tty, supports_utf8)
+        == zdirstat::map::Glyphs::Utf8
 }
 
 fn existing_direct_error(client: &Client, error: api::Error) -> FrameError {
@@ -1876,7 +1928,7 @@ fn existing_direct_error(client: &Client, error: api::Error) -> FrameError {
     }
 }
 
-fn connect_error(client: &Client, error: api::Error) -> String {
+pub(crate) fn connect_error(client: &Client, error: api::Error) -> String {
     match error {
         api::Error::Transport(_)
         | api::Error::Timeout
@@ -2510,5 +2562,106 @@ mod automatic_service_tests {
         drop(listener);
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         assert!(!status_is_live(&client));
+    }
+
+    #[test]
+    fn subcommand_indexed_args_validate_without_volumes_arg() {
+        let subcommand = Command::new("tree")
+            .args(subcommand_indexed_args())
+            .arg(index_file_arg())
+            .arg(refresh_index_arg(false));
+        subcommand.clone().debug_assert();
+
+        for args in [
+            vec!["tree"],
+            vec!["tree", "--indexed"],
+            vec!["tree", "--indexed=true"],
+            vec!["tree", "--indexed=false"],
+            vec!["tree", "--indexed", "--refresh-index"],
+            vec!["tree", "--server", "localhost"],
+            vec!["tree", "--endpoint", "http://127.0.0.1:8118"],
+            vec!["tree", "--index-file", "index.sqlite3"],
+        ] {
+            assert!(
+                subcommand
+                    .clone()
+                    .try_get_matches_from(args.clone())
+                    .is_ok(),
+                "expected subcommand args to parse: {args:?}"
+            );
+        }
+        for invalid in [
+            vec!["tree", "--refresh-index"],
+            vec![
+                "tree",
+                "--server",
+                "localhost",
+                "--index-file",
+                "db.sqlite3",
+            ],
+            vec![
+                "tree",
+                "--endpoint",
+                "http://127.0.0.1:8118",
+                "--index-file",
+                "db.sqlite3",
+            ],
+            vec![
+                "tree",
+                "--server",
+                "localhost",
+                "--endpoint",
+                "http://127.0.0.1:8118",
+            ],
+        ] {
+            assert!(
+                subcommand
+                    .clone()
+                    .try_get_matches_from(invalid.clone())
+                    .is_err(),
+                "expected subcommand args to fail: {invalid:?}"
+            );
+        }
+
+        // Root command retains the --volumes conflicts.
+        crate::command().debug_assert();
+        for invalid in [
+            vec!["zdirstat", "--indexed", "--volumes"],
+            vec!["zdirstat", "--server", "localhost", "--volumes"],
+            vec!["zdirstat", "--indexed", "--refresh-index", "--volumes"],
+        ] {
+            assert!(
+                crate::command()
+                    .try_get_matches_from(invalid.clone())
+                    .is_err(),
+                "expected root conflict with --volumes: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_unicode_honors_auto_glyphs_on_non_utf8_ttys() {
+        let default_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree"])
+            .unwrap();
+        assert!(!progress_unicode_for(&default_tree, true, false));
+        assert!(progress_unicode_for(&default_tree, true, true));
+        assert!(progress_unicode_for(&default_tree, false, false));
+
+        let auto_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "auto"])
+            .unwrap();
+        assert!(!progress_unicode_for(&auto_tree, true, false));
+        assert!(progress_unicode_for(&auto_tree, true, true));
+
+        let utf8_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "utf8"])
+            .unwrap();
+        assert!(progress_unicode_for(&utf8_tree, true, false));
+
+        let ascii_tree = crate::tree_cli::command()
+            .try_get_matches_from(["tree", "--glyphs", "ascii"])
+            .unwrap();
+        assert!(!progress_unicode_for(&ascii_tree, true, true));
     }
 }

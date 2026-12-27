@@ -67,13 +67,15 @@ pub fn run_indexed_directory_appearance(
 fn run_indexed_directory_inner(
     root: std::path::PathBuf,
     mut page: DirectoryPage,
-    options: Options,
+    mut options: Options,
     config: Config,
     scope: Scope,
     mut palette: TerminalPalette,
     automatic: bool,
     mut fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
 ) -> Result<(), FrameError> {
+    options.resolve_for_terminal();
+    super::sync_options_theme(&mut options, palette);
     with_terminal_appearance(
         "the indexed disk map",
         "map",
@@ -92,10 +94,8 @@ fn run_indexed_directory_inner(
                     let watermark = page.watermark;
                     let snapshot = directory_projection(page)?;
                     let vim = config.open(scope.clone())?.vim_bindings()?;
-                    let page_options = Options {
-                        theme: crate::tui::Theme::from(palette.theme),
-                        ..options
-                    };
+                    let mut page_options = options;
+                    super::sync_options_theme(&mut page_options, palette);
                     let mut app = MapApp::new(
                         &snapshot,
                         page_options,
