@@ -38,7 +38,7 @@ file-format = { version = "0.29.0", default-features = false, features = ["reade
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
 futures-util = { version = "0.3", features = ["sink"] }
-gotel = { git = "https://github.com/zfogg/gotel", rev = "2254b009da7d968a5c759cebf15d77ebbd4a3230", version = "0.18.0", default-features = false, features = [
+gotel = { git = "https://github.com/zfogg/gotel", rev = "e67a20fd825596b49535a35fec1e11be93139155", version = "0.18.0", default-features = false, features = [
   "db-rusqlite",
   "http-axum",
   "http-headers",

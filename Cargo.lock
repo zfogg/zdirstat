@@ -732,6 +732,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1505,10 +1514,11 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gotel"
 version = "0.18.0"
-source = "git+https://github.com/zfogg/gotel?rev=2254b009da7d968a5c759cebf15d77ebbd4a3230#2254b009da7d968a5c759cebf15d77ebbd4a3230"
+source = "git+https://github.com/zfogg/gotel?rev=e67a20fd825596b49535a35fec1e11be93139155#e67a20fd825596b49535a35fec1e11be93139155"
 dependencies = [
  "async-trait",
  "axum",
+ "crossbeam-queue",
  "http",
  "http-body",
  "libc",
@@ -3964,8 +3974,8 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sequel"
-version = "0.2.5"
-source = "git+https://github.com/zfogg/sequel?rev=b1928bab2fc364ca5999bdb90ae2df25618c1621#b1928bab2fc364ca5999bdb90ae2df25618c1621"
+version = "0.5.0"
+source = "git+https://github.com/zfogg/sequel?rev=9c8059871931b43c14903981e11579a36969b816#9c8059871931b43c14903981e11579a36969b816"
 dependencies = [
  "cc",
 ]
