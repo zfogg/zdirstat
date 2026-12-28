@@ -51,3 +51,48 @@ function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
         $first = $false
     }
 }
+
+# Create new objects with a trusted owner from the outset. Never change the
+# owner of an existing object, which could have been placed by another user.
+function New-AdminOnlySecurity([bool] $Directory) {
+    $security = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+    $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    $security.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($Directory) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+    foreach ($entry in @(
+        @('S-1-5-18', [Security.AccessControl.FileSystemRights]::FullControl),
+        @('S-1-5-32-544', [Security.AccessControl.FileSystemRights]::FullControl),
+        @('S-1-5-32-545', [Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($entry[0]), $entry[1], $inheritance,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    return $security
+}
+
+function Ensure-AdminOnlyDirectory([string] $Path) {
+    if (Test-Path -LiteralPath $Path) { Assert-AdminOnlyInstallPath $Path; return }
+    $parent = [IO.Directory]::GetParent($Path)
+    if ($null -eq $parent) { throw "Cannot create protected directory '$Path'." }
+    Ensure-AdminOnlyDirectory $parent.FullName
+    $security = New-AdminOnlySecurity $true
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        [void] [IO.FileSystemAclExtensions]::CreateDirectory($security, $Path)
+    } else {
+        [void] [IO.Directory]::CreateDirectory($Path, $security)
+    }
+    # A pre-existing or raced-in object is never repaired or accepted unchecked.
+    Assert-AdminOnlyInstallPath $Path
+}
+
+function New-AdminOnlyFile([string] $Path) {
+    $security = New-AdminOnlySecurity $false
+    $rights = [Security.AccessControl.FileSystemRights]::Write
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), [IO.FileMode]::CreateNew,
+            $rights, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
+    }
+    return [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, $rights,
+        [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
+}

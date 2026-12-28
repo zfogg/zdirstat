@@ -10,6 +10,16 @@ SCRIPT = Path(__file__).resolve().parents[1] / "service/windows/service.ps1"
 INJECT = r"""
 function Test-Elevated { return $true }
 function Assert-AdminOnlyInstallPath { param($Path, $File) if ($Path -eq $env:TEST_DENY_DIR) { throw 'injected destination ACL denial' } }
+function Ensure-AdminOnlyDirectory {
+    param([string] $Path)
+    if (Test-Path -LiteralPath $Path) { Assert-AdminOnlyInstallPath $Path; return }
+    [void] [IO.Directory]::CreateDirectory($Path)
+    Assert-AdminOnlyInstallPath $Path
+}
+function New-AdminOnlyFile {
+    param([string] $Path)
+    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+}
 function Find-Service { return $script:fakeService }
 function Get-CimInstance { return $null }
 function Get-ProgramDirectory { param($Base, $Name) return $env:TEST_DEFAULT_DIR }
