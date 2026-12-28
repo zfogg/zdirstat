@@ -953,6 +953,12 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
 #[cfg(windows)]
 #[tokio::test]
 async fn standalone_mft_fallback_forwards_fresh_preview() {
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        eprintln!(
+            "skipped: this test requires an unelevated token; the NTFS provider requires elevation"
+        );
+        return;
+    }
     check_standalone_indexer_and_server("mft", 80).await;
 }
 
