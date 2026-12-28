@@ -2000,7 +2000,8 @@ pub(super) async fn follow(
         tokio::pin!(refresh);
         let mut admitted = !request_refresh || admitted_root.as_ref() == Some(&refresh_root);
         let mut dirty = view.frame.as_ref().is_none_or(|frame| {
-            frame.request != *requests.borrow() || frame.page.watermark.0 < revision.0
+            frame.request != resolved_request(&requests, canonical_alias.as_ref())
+                || frame.page.watermark.0 < revision.0
         });
         let mut resnapshot_required = false;
         let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
@@ -2126,7 +2127,12 @@ pub(super) async fn follow(
                         if let Some((revision, _)) = acknowledged { reducer.acknowledge_identity_changes_at(revision); }
                         view.transition_revision = None;
                         if let Some(frame) = future_frame.take() {
-                            if frame.page.watermark == observed {
+                            if requests.has_changed().unwrap_or(true)
+                                || frame.request
+                                    != resolved_request(&requests, canonical_alias.as_ref())
+                            {
+                                dirty = true;
+                            } else if frame.page.watermark == observed {
                                 match page_reducer(&frame, &reducer, &interest, &view, observed, &fence, &requests, &interests) {
                                     Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); view.fresh_root_generation = None; dirty = false; restart_after_frame = !preserved; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
@@ -2165,11 +2171,7 @@ pub(super) async fn follow(
                     continue;
                 }
                 _ = time::sleep_until(next_load), if dirty && loading.is_none() && future_frame.is_none() => {
-                    let mut request = requests.borrow().clone();
-                    if let Some((alias, resolved)) = &canonical_alias && request.root == *alias {
-                        request.root = resolved.clone();
-                    }
-                    request.watermark = None;
+                    let request = resolved_request(&requests, canonical_alias.as_ref());
                     let client = client.clone();
                     let context = telemetry::Context::current();
                     let fetch_gate = Arc::clone(proof_gate);
@@ -2184,9 +2186,17 @@ pub(super) async fn follow(
                 } => {
                     loading = None;
                     // A newer navigation always wins over an in-flight result.
-                    if requests.has_changed().unwrap_or(true) { continue; }
+                    if requests.has_changed().unwrap_or(true) {
+                        dirty = true;
+                        continue;
+                    }
                     match result.expect("a loading task produced the result") {
                         Ok(Ok(frame)) => {
+                            if frame.request != resolved_request(&requests, canonical_alias.as_ref())
+                            {
+                                dirty = true;
+                                continue;
+                            }
                             if acknowledgements.has_changed().unwrap_or(false) {
                                 let acknowledged = *acknowledgements.borrow_and_update();
                                 if acknowledged
@@ -2471,7 +2481,14 @@ pub(super) async fn follow(
                         break;
                     }
                     if let Some(frame) = future_frame.take() {
-                        if frame.page.watermark == observed && view.identity_changes.is_empty() {
+                        if requests.has_changed().unwrap_or(true)
+                            || frame.request
+                                != resolved_request(&requests, canonical_alias.as_ref())
+                        {
+                            // A newer navigation supersedes any buffered frame.
+                        } else if frame.page.watermark == observed
+                            && view.identity_changes.is_empty()
+                        {
                             match page_reducer(
                                 &frame, &reducer, &interest, &view, observed, &fence, &requests,
                                 &interests,
@@ -2497,10 +2514,10 @@ pub(super) async fn follow(
                             future_frame = Some(frame);
                         }
                     }
-                    dirty = view
-                        .frame
-                        .as_ref()
-                        .is_none_or(|frame| frame.page.watermark.0 < observed.0);
+                    dirty = view.frame.as_ref().is_none_or(|frame| {
+                        frame.request != resolved_request(&requests, canonical_alias.as_ref())
+                            || frame.page.watermark.0 < observed.0
+                    });
                     update_catchup(&mut view, observed, replay_to, admitted);
                     proof_gate.publish(&updates, view.clone());
                     if restart_after_frame {
@@ -2587,6 +2604,20 @@ pub(super) async fn follow(
         }
         retained = Some((reducer, observed, refresh_root, baseline_request));
     }
+}
+
+fn resolved_request(
+    requests: &watch::Receiver<DirectoryRequest>,
+    canonical_alias: Option<&(PathBuf, PathBuf)>,
+) -> DirectoryRequest {
+    let mut request = requests.borrow().clone();
+    if let Some((alias, resolved)) = canonical_alias
+        && request.root == *alias
+    {
+        request.root = resolved.clone();
+    }
+    request.watermark = None;
+    request
 }
 
 async fn fetch_for_feed(

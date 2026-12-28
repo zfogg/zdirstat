@@ -404,6 +404,8 @@ struct Shared {
     halted_by_size_cap: AtomicBool,
     #[cfg(test)]
     test_forced_scan_locks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_disable_watcher: AtomicBool,
 }
 
 /// Verified local observations pushed by a loopback CLI client to write back into the index DB.
@@ -582,6 +584,8 @@ impl RefreshHandle {
             halted_by_size_cap: AtomicBool::new(false),
             #[cfg(test)]
             test_forced_scan_locks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_disable_watcher: AtomicBool::new(false),
         })))
     }
 
@@ -1536,6 +1540,11 @@ impl RootWatch {
         index_file: Option<&Path>,
         ntfs_mft: bool,
     ) {
+        #[cfg(test)]
+        if shared.test_disable_watcher.load(Ordering::Acquire) {
+            self.sync_watch_complete(shared);
+            return;
+        }
         let identity = resolved_root(&self.path)
             .and_then(|()| observe_file(&self.path))
             .ok()
@@ -3351,7 +3360,7 @@ fn finish_scan(
         let retry_at = now + retry_delay;
         if state.managed_initial_pending && status.path != status.root {
             state.initial_hint_backoff.retain(|_, until| *until > now);
-            if status.error.is_some()
+            if (status.error.is_some() || status.issues > 0)
                 && (state.initial_hint_backoff.len() < MAX_DIRTY_BRANCHES
                     || state.initial_hint_backoff.contains_key(&status.path))
             {
@@ -3367,7 +3376,7 @@ fn finish_scan(
                     state.initial_hint_backoff.insert(path.clone(), retry_at);
                 }
             }
-            if status.error.is_none() && retries.is_empty() {
+            if status.error.is_none() && status.issues == 0 && retries.is_empty() {
                 state
                     .initial_hint_backoff
                     .retain(|path, _| !path.starts_with(&status.path));
@@ -5761,6 +5770,9 @@ mod tests {
         index.commit_revision(&[scan]).unwrap();
         let baseline = index.read().unwrap().watermark();
         std::fs::write(root.join("new.txt"), b"new").unwrap();
+        // Avoid macOS FSEvents replaying the pre-start write as an unrelated
+        // Changed scan while asserting exact forced-refresh revision counts.
+        handle.0.test_disable_watcher.store(true, Ordering::Release);
         let (preview_tx, preview_rx) = mpsc::channel();
         let runtime = Runtime::start_revisions_with_preview(
             index.clone(),

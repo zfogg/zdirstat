@@ -9233,10 +9233,10 @@ mod tests {
     fn continuous_watcher_invalidates_worker_even_if_its_own_watch_misses_change() {
         use std::sync::atomic::{AtomicU8, Ordering};
         let continuous_root = tempfile::tempdir().unwrap();
-        let worker_root = tempfile::tempdir().unwrap();
         let watch = super::super::changes::ContinuousHints::open(continuous_root.path()).unwrap();
-        let worker =
-            super::super::changes::ProvisionalChangeWatch::open(worker_root.path()).unwrap();
+        // Use a synthetic worker watch so macOS FSEvents tempdir setup noise
+        // cannot trip the worker signal that is meant to miss the change.
+        let worker = super::super::changes::ProvisionalChangeWatch::open_synthetic_test();
         let signal = watch.signal();
         let worker_signal = worker.signal();
         let baseline = signal.generation().unwrap();

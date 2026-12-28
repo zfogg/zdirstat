@@ -2144,6 +2144,12 @@ mod tests {
         }
         let _restore = Restore(blocked.clone());
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        // Avoid macOS FSEvents replaying the pre-start setup/chmod as an
+        // unrelated Changed subtree scan while asserting initial-retry counts.
+        handle
+            .0
+            .test_disable_watcher
+            .store(true, std::sync::atomic::Ordering::Release);
         let (sender, receiver) = mpsc::channel();
         let watched_root = root.clone();
         let runtime = super::super::Runtime::start_revisions_with_preview(
@@ -2223,5 +2229,65 @@ mod tests {
         );
         drop(read);
         drop(runtime);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_subtree_refresh_preserves_stale_unreadable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads the process identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("retained.txt"), b"retained").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let blocked = root.join("blocked");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::MarkStale {
+                    path: blocked.clone(),
+                    at: SystemTime::now(),
+                }],
+            )])
+            .unwrap();
+        let blocked_id = index
+            .read()
+            .unwrap()
+            .by_path(&root, &blocked)
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(blocked.clone());
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let refresh = index
+            .prepare_scan(&root, Some(blocked_id), 1, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[refresh]).unwrap();
+        let read = index.read().unwrap();
+        assert!(read.by_path(&root, &blocked).unwrap().unwrap().entry.stale);
+        assert!(
+            read.by_path(&root, &blocked.join("retained.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
     }
 }

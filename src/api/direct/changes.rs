@@ -508,7 +508,7 @@ impl State {
 /// change. A returned generation is not evidence that no change occurred.
 pub struct ProvisionalChangeWatch {
     state: Arc<State>,
-    _watcher: RecommendedWatcher,
+    _watcher: Option<RecommendedWatcher>,
 }
 
 /// A cloneable signal for a source worker. Dropping the watch invalidates all
@@ -566,6 +566,14 @@ fn is_read_only_mount(path: &Path) -> bool {
 }
 
 impl ProvisionalChangeWatch {
+    #[cfg(test)]
+    pub(super) fn open_synthetic_test() -> Self {
+        Self {
+            state: Arc::new(State::default()),
+            _watcher: None,
+        }
+    }
+
     pub fn open(root: &Path) -> io::Result<Self> {
         Self::open_with_change_flag(root, None, None)
     }
@@ -608,7 +616,7 @@ impl ProvisionalChangeWatch {
         watcher.watch(root, mode).map_err(io::Error::other)?;
         Ok(Self {
             state,
-            _watcher: watcher,
+            _watcher: Some(watcher),
         })
     }
 

@@ -300,6 +300,20 @@ impl Refresh {
                         .map(|parent| NativePath::new(&parent.entry.path))
                 })
                 .transpose()?;
+            let preserve_stale = entry.kind == EntryKind::Directory
+                && entry.coverage == Coverage::Unobserved
+                && (node.retain_missing || failed_paths.contains(&entry.path))
+                && previous.as_ref().is_some_and(|prior| {
+                    prior.data.metadata.kind == EntryKind::Directory
+                        && prior.data.metadata.stale
+                        && prior.data.metadata.object == entry.object
+                        && prior
+                            .data
+                            .metadata
+                            .created
+                            .zip(entry.created_at.map(Stamp::from))
+                            .is_none_or(|(old, new)| old == new)
+                });
             let metadata = Metadata {
                 kind: entry.kind,
                 object: entry.object,
@@ -309,7 +323,7 @@ impl Refresh {
                 object_observed: entry.observed_at.map(Stamp::from),
                 modified: entry.modified_at.map(Stamp::from),
                 created: entry.created_at.map(Stamp::from),
-                stale: false,
+                stale: preserve_stale,
                 direct: entry.coverage,
             };
             bincode::serialize_into(
