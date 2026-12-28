@@ -1133,6 +1133,85 @@ mod staged_scan_tests {
     use std::{fs, ops::ControlFlow};
 
     #[test]
+    fn reused_root_object_with_changed_creation_invalidates_scan_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        assert!(observation.object.is_some());
+        let prior_created = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap()
+            .entry
+            .created_at;
+        let created = match prior_created {
+            Some(created) => created,
+            None => {
+                let created =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+                observation.created_at = Some(created);
+                observation.observed_at += std::time::Duration::from_secs(1);
+                let revision = index.read().unwrap().root_revision(&root).unwrap();
+                index
+                    .commit_revision(&[Update::changes(
+                        root.clone(),
+                        revision,
+                        vec![Change::Put {
+                            observation: observation.clone(),
+                            coverage: Coverage::Complete,
+                        }],
+                    )])
+                    .unwrap();
+                created
+            }
+        };
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some_and(|scan| scan.issues.is_empty())
+        );
+        observation.created_at = Some(created + std::time::Duration::from_secs(1));
+        observation.observed_at += std::time::Duration::from_secs(2);
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let commit = index
+            .commit(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+        assert!(
+            commit.roots[0]
+                .completed_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+    }
+
+    #[test]
     fn root_replacement_invalidates_old_scan_evidence_in_database_and_replay() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");

@@ -2038,6 +2038,32 @@ fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
 }
 
+#[test]
+fn full_live_commit_rejects_duplicate_entry_deltas_without_advancing() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let file = snapshot
+        .entries()
+        .find(|entry| entry.kind == EntryKind::File)
+        .unwrap()
+        .clone();
+    for changes in [
+        vec![EntryDelta::Remove(file.id), EntryDelta::Remove(file.id)],
+        vec![upsert(file.clone()), EntryDelta::Remove(file.id)],
+        vec![EntryDelta::Remove(file.id), upsert(file.clone())],
+    ] {
+        let mut replica = Replica::default();
+        replica.reset(&root, response(&snapshot, 1)).unwrap();
+        assert!(replica.apply(&root, commit(&root, 2, changes)).is_err());
+        assert_eq!(replica.revision, Revision(1));
+        assert_eq!(replica.entries.get(&file.id), Some(&file));
+        replica
+            .apply(&root, commit(&root, 2, vec![EntryDelta::Remove(file.id)]))
+            .unwrap();
+        assert_eq!(replica.revision, Revision(2));
+        assert!(!replica.entries.contains_key(&file.id));
+    }
+}
+
 fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("root/branch")).unwrap();
@@ -3726,6 +3752,15 @@ async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> Li
 
 #[tokio::test]
 async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(false).await;
+}
+
+#[tokio::test]
+async fn duplicate_live_entry_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(true).await;
+}
+
+async fn check_invalid_batch_recovery(duplicate: bool) {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
     let last = response(&snapshot, 2);
@@ -3735,9 +3770,14 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
         .unwrap()
         .clone();
     let selected = broken.id;
-    broken.parent = Some(EntryId(999));
+    let entries = if duplicate {
+        vec![upsert(broken.clone()), upsert(broken)]
+    } else {
+        broken.parent = Some(EntryId(999));
+        vec![upsert(broken)]
+    };
     let invalid = serde_json::to_string(&StreamEvent::Commit {
-        commit: commit(&root, 2, vec![upsert(broken)]),
+        commit: commit(&root, 2, entries),
     })
     .unwrap();
     let (observe, mut seen) = mpsc::unbounded_channel();

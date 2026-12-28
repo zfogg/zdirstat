@@ -1210,19 +1210,26 @@ impl<'a> Writer<'a> {
         at: Stamp,
     ) -> Result<bool, Error> {
         let old = previous.map(|record| &record.data.metadata);
+        let created_changed = old.is_some_and(|old| {
+            old.created
+                .zip(metadata.created)
+                .is_some_and(|(old, new)| old != new)
+        });
         let replacement = old.is_some_and(|old| {
             (old.kind == EntryKind::Directory || metadata.kind == EntryKind::Directory)
                 && (old.kind != metadata.kind
                     || old
                         .object
                         .zip(metadata.object)
-                        .is_some_and(|(old, new)| old != new))
+                        .is_some_and(|(old, new)| old != new)
+                    || created_changed)
         });
         let recreated = old.is_none()
             && metadata.kind == EntryKind::Directory
             && self.incarnation(path)?.is_some();
         if *path == self.root
             && (recreated
+                || replacement
                 || old
                     .is_some_and(|old| old.kind != metadata.kind || old.object != metadata.object))
         {

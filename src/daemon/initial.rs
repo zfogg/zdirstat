@@ -120,8 +120,9 @@ impl IssueExamples {
 
 // Keep an unchanged stale directory stale until enumeration succeeds; a
 // failed retry should not publish a spurious fresh-then-stale transition.
-fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+fn same_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
     prior.entry.kind == EntryKind::Directory
+        && observed.kind == EntryKind::Directory
         && prior.entry.object.is_some()
         && prior.entry.object == observed.object
         && prior
@@ -129,7 +130,10 @@ fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bo
             .created_at
             .zip(observed.created_at)
             .is_none_or(|(old, new)| old == new)
-        && prior.direct_coverage == Coverage::Unobserved
+}
+
+fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+    same_directory(prior, observed) && prior.direct_coverage == Coverage::Unobserved
 }
 
 // A retry may rediscover a directory that is already explicitly unobserved.
@@ -161,6 +165,9 @@ fn should_record_child(
         // The failed parent is marked stale after its listing, including this
         // entry, until a later complete observation can replace it safely.
         Some(_) if incomplete => false,
+        // Retain a known directory's last committed view until its listing
+        // finishes. A changed identity still replaces it immediately.
+        Some(prior) if same_directory(prior, observed) => false,
         Some(prior) => !unchanged_child(prior, observed),
         None => true,
     }
@@ -886,7 +893,7 @@ fn run_pending(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let (observation, errors) = match observe(&directory) {
+        let (observation, mut errors) = match observe(&directory) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
                 live.remove(&directory);
@@ -918,6 +925,17 @@ fn run_pending(
                 continue;
             }
         };
+        if observation.kind == EntryKind::Directory
+            && observation.object.is_none()
+            && index
+                .read()?
+                .by_path(root, &directory)?
+                .is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+        {
+            errors.push(io::Error::other("directory identity is unavailable"));
+        }
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
             if let Some(issue) = errors.first() {
@@ -946,7 +964,7 @@ fn run_pending(
         let already_pending = index
             .read()?
             .by_path(root, &directory)?
-            .is_some_and(|prior| already_pending_directory(&prior, &observation));
+            .is_some_and(|prior| same_directory(&prior, &observation));
         let mut changes = if already_pending {
             Vec::new()
         } else {
@@ -1020,7 +1038,7 @@ fn run_pending(
             ) {
                 continue;
             }
-            let (child, issues) = match observe(&path) {
+            let (child, mut issues) = match observe(&path) {
                 Ok(child) => child,
                 Err(error) => {
                     failed = true;
@@ -1034,6 +1052,15 @@ fn run_pending(
                     continue;
                 }
             };
+            let prior = read.by_path(root, &child.path)?;
+            if child.kind == EntryKind::Directory
+                && child.object.is_none()
+                && prior.as_ref().is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+            {
+                issues.push(io::Error::other("directory identity is unavailable"));
+            }
             observed_child = true;
             status.observed += 1;
             if child.kind == EntryKind::File {
@@ -1076,7 +1103,6 @@ fn run_pending(
             if directory_child && same_volume {
                 children.push(path);
             }
-            let prior = read.by_path(root, &child.path)?;
             if !issues.is_empty()
                 && let Some(prior) = prior.as_ref()
                 && (prior.entry.kind == EntryKind::Directory
@@ -1846,15 +1872,119 @@ mod tests {
         let mut modified = observed.clone();
         modified.modified_at = Some(SystemTime::UNIX_EPOCH);
         assert!(!unchanged_child(&prior, &modified));
-        assert!(should_record_child(Some(&prior), &modified, false));
+        assert!(!should_record_child(Some(&prior), &modified, false));
         let mut replaced = observed.clone();
         replaced.object = None;
         assert!(!unchanged_child(&prior, &replaced));
         assert!(!should_record_child(Some(&prior), &replaced, true));
+        assert!(should_record_child(Some(&prior), &replaced, false));
         assert!(should_record_child(None, &replaced, true));
         let mut complete = prior.clone();
         complete.direct_coverage = Coverage::Complete;
         assert!(!unchanged_child(&complete, &observed));
+        assert!(!should_record_child(Some(&complete), &observed, false));
+    }
+
+    #[test]
+    fn missing_directory_identity_retains_stale_data_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("branch")).unwrap();
+        std::fs::write(root.join("branch/file"), b"retained").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let branch = root.join("branch");
+        let file = branch.join("file");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let previous = index
+            .read()
+            .unwrap()
+            .by_path(&root, &branch)
+            .unwrap()
+            .unwrap();
+        assert!(previous.entry.object.is_some());
+        let root_object = observe_file(&root).unwrap().0.object;
+        let fail = std::cell::Cell::new(true);
+        let observer = |path: &Path| {
+            let (mut observation, issues) = observe_file(path)?;
+            if path == branch && fail.get() {
+                observation.object = None;
+            }
+            Ok((observation, issues))
+        };
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(mut request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[request.update(revision)])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+            let mut status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let run_once = |status: &mut Progress| {
+                run_with_observer(
+                    (&index, &root, root_object),
+                    (&handle.0, &pacer, &pacer, &sender, &settings),
+                    status,
+                    &|_| {},
+                    (&|_| {}, false, &|| false),
+                    &observer,
+                )
+            };
+            assert!(run_once(&mut status).is_err());
+            assert!(
+                status
+                    .issue_examples
+                    .as_deref()
+                    .unwrap()
+                    .contains("directory identity is unavailable")
+            );
+            let read = index.read().unwrap();
+            let retained = read.by_path(&root, &branch).unwrap().unwrap();
+            assert!(retained.entry.stale);
+            assert_eq!(retained.entry.object, previous.entry.object);
+            assert!(read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            fail.set(false);
+            assert!(run_once(&mut status).unwrap());
+            let read = index.read().unwrap();
+            assert!(!read.by_path(&root, &branch).unwrap().unwrap().entry.stale);
+            assert!(!read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            drop(sender);
+        });
     }
 
     #[test]
