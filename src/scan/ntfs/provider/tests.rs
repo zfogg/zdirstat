@@ -1828,3 +1828,103 @@ mod scoped_identity_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod partial_coverage_tests {
+    use super::super::*;
+    use std::path::PathBuf;
+
+    fn sample_observation(
+        path: PathBuf,
+        kind: EntryKind,
+        size: u64,
+        now: SystemTime,
+    ) -> Observation {
+        Observation {
+            path,
+            kind,
+            object: None,
+            links: None,
+            bytes: if kind == EntryKind::File {
+                ByteSizes {
+                    apparent: Bytes::Known(size),
+                    allocated: Bytes::Known(size),
+                }
+            } else {
+                ZERO
+            },
+            observed_at: now,
+            modified_at: Some(now),
+            created_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn unfenced_ntfs_scan_marks_directories_partial_and_records_journal_continuity_issue() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let root = PathBuf::from("/fixture");
+        let sub = root.join("sub");
+        let file = sub.join("one.txt");
+
+        for incomplete_evidence in [false, true] {
+            let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+            let mut scan = Scan::new(&mut on_event);
+            let root_pos = scan.nodes.len();
+            scan.add(
+                None,
+                sample_observation(root.clone(), EntryKind::Directory, 0, now),
+                Vec::new(),
+            );
+            let sub_pos = scan.nodes.len();
+            scan.add(
+                Some(root_pos),
+                sample_observation(sub.clone(), EntryKind::Directory, 0, now),
+                Vec::new(),
+            );
+            let file_pos = scan.nodes.len();
+            scan.add(
+                Some(sub_pos),
+                sample_observation(file.clone(), EntryKind::File, 5, now),
+                Vec::new(),
+            );
+
+            mark_unfenced_ntfs_partial(&mut scan, &root, incomplete_evidence);
+
+            assert_eq!(scan.nodes[root_pos].entry.coverage, Coverage::Partial);
+            assert!(scan.nodes[root_pos].retain_missing);
+            assert_eq!(scan.nodes[sub_pos].entry.coverage, Coverage::Partial);
+            assert!(scan.nodes[sub_pos].retain_missing);
+            assert_eq!(scan.nodes[file_pos].entry.coverage, Coverage::Complete);
+            assert!(!scan.nodes[file_pos].retain_missing);
+
+            let tree = scan.finish(None, now).unwrap();
+            assert_eq!(tree.snapshot.root().coverage, Coverage::Partial);
+            assert_eq!(
+                tree.snapshot.root().subtree_bytes.apparent,
+                Bytes::Partial(5)
+            );
+            let sub_entry = tree
+                .snapshot
+                .entries()
+                .find(|entry| entry.path == sub)
+                .unwrap();
+            assert_eq!(sub_entry.coverage, Coverage::Partial);
+            assert_eq!(sub_entry.subtree_bytes.apparent, Bytes::Partial(5));
+
+            let issues = tree.snapshot.issues();
+            assert!(issues.iter().any(|issue| {
+                issue.path == root
+                    && issue.kind == io::ErrorKind::Unsupported
+                    && issue.message == UNFENCED_NTFS_ISSUE
+            }));
+            assert_eq!(
+                issues.iter().any(|issue| {
+                    issue.path == root
+                        && issue.message
+                            == "NTFS MFT records changed or could not be inspected completely"
+                }),
+                incomplete_evidence
+            );
+        }
+    }
+}

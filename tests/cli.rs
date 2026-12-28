@@ -253,22 +253,55 @@ fn scan_method_accepts_walk_and_mft() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
         if flag == "--scan-method=walk" {
             assert!(result.stderr.is_empty(), "{result:?}");
-        }
-        #[cfg(windows)]
-        if flag == "--scan-method=mft" {
-            let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(
-                stderr.is_empty() || stderr.contains("NTFS MFT fallback:"),
+                stdout.lines().any(|line| line == "Coverage: complete"),
                 "{result:?}"
             );
+            assert!(
+                stdout.lines().any(|line| line == "Apparent: 5 B"),
+                "{result:?}"
+            );
+        } else if stderr.is_empty() || stderr.contains("NTFS MFT fallback:") {
+            assert!(
+                stdout.lines().any(|line| line == "Coverage: complete"),
+                "{result:?}"
+            );
+            assert!(
+                stdout.lines().any(|line| line == "Apparent: 5 B"),
+                "{result:?}"
+            );
+        } else {
+            assert!(stderr.contains("has partial coverage"), "{result:?}");
+            assert!(
+                stderr.contains("NTFS scan is provisional: journal continuity was not verified"),
+                "{result:?}"
+            );
+            assert!(
+                stdout.lines().any(|line| line == "Coverage: partial"),
+                "{result:?}"
+            );
+            let changed_during_scan =
+                stderr.contains("NTFS MFT records changed or could not be inspected completely");
+            let has_partial_apparent = stdout.lines().any(|line| line == "Apparent: 5+ B");
+            assert!(
+                has_partial_apparent
+                    || (changed_during_scan
+                        && stdout.lines().any(|line| line == "Apparent: unknown")),
+                "{result:?}"
+            );
+            if has_partial_apparent {
+                assert!(
+                    stdout
+                        .lines()
+                        .any(|line| line == "Age evidence coverage: partial"),
+                    "{result:?}"
+                );
+            }
         }
-        assert!(
-            String::from_utf8_lossy(&result.stdout)
-                .lines()
-                .any(|line| line == "Apparent: 5 B" || line == "Apparent: 5+ B")
-        );
     }
     let invalid = zdirstat()
         .arg("--scan-method=stat")
@@ -276,6 +309,113 @@ fn scan_method_accepts_walk_and_mft() {
         .output()
         .unwrap();
     assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[cfg(windows)]
+#[test]
+fn elevated_windows_mft_reports_partial_coverage_and_unverified_journal_continuity() {
+    use std::ops::ControlFlow;
+    use zdirstat::{
+        scan::{NativeSnapshotProvider, ScanEvent},
+        snapshot::{Bytes, Coverage, EntryKind},
+    };
+
+    let in_windows_ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_OS").as_deref() == Ok("Windows");
+    if !in_windows_ci && !zdirstat::util::elevation::is_elevated().unwrap() {
+        eprintln!(
+            "skipped: live NTFS MFT partial-coverage check requires an elevated Windows token"
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("one.txt"), b"hello").unwrap();
+    fs::write(sub.join("two.txt"), b"worlds").unwrap();
+    if !in_windows_ci && !zdirstat::scan::ntfs::is_ntfs_path(&root) {
+        eprintln!("skipped: temporary fixture is not on an NTFS volume");
+        return;
+    }
+
+    let mut used_mft = false;
+    let snapshot = NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(
+        used_mft,
+        "expected live NTFS MFT provider on elevated Windows runner"
+    );
+    assert_eq!(snapshot.root().coverage, Coverage::Partial);
+    for entry in snapshot.entries() {
+        if entry.kind == EntryKind::Directory {
+            assert_eq!(
+                entry.coverage,
+                Coverage::Partial,
+                "directory {:?} should be partial without journal continuity",
+                entry.path
+            );
+        }
+    }
+    assert!(
+        snapshot.issues().iter().any(|issue| {
+            issue.kind == std::io::ErrorKind::Unsupported
+                && issue.message == "NTFS scan is provisional: journal continuity was not verified"
+        }),
+        "missing unverified journal-continuity issue: {:?}",
+        snapshot.issues()
+    );
+    let snapshot_incomplete = snapshot
+        .issues()
+        .iter()
+        .any(|issue| issue.message.contains("NTFS MFT records changed"));
+    match snapshot.root().subtree_bytes.apparent {
+        Bytes::Partial(11) => {}
+        Bytes::Unknown if snapshot_incomplete => {}
+        other => panic!("unexpected MFT apparent total: {other:?}"),
+    }
+
+    let output = zdirstat()
+        .args(["--indexed=false", "--scan-method=mft"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("NTFS MFT fallback:"),
+        "expected live MFT scan without walk fallback: {output:?}"
+    );
+    assert!(stderr.contains("has partial coverage"), "{output:?}");
+    assert!(
+        stderr.contains("NTFS scan is provisional: journal continuity was not verified"),
+        "{output:?}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "Coverage: partial"),
+        "{output:?}"
+    );
+    let cli_incomplete =
+        stderr.contains("NTFS MFT records changed or could not be inspected completely");
+    let has_partial_apparent = stdout.lines().any(|line| line == "Apparent: 11+ B");
+    assert!(
+        has_partial_apparent
+            || (cli_incomplete && stdout.lines().any(|line| line == "Apparent: unknown")),
+        "{output:?}"
+    );
+    if has_partial_apparent {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "Age evidence coverage: partial"),
+            "{output:?}"
+        );
+    }
 }
 
 #[test]
@@ -340,17 +480,28 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         fs::create_dir(dir).unwrap();
     }
     let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    // Path-resolution fixtures use the deterministic walk provider so an
+    // elevated Windows runner does not select a provisional live MFT scan.
     let cases = [
-        (vec![], temp.path()),
-        (vec!["."], temp.path()),
-        (vec!["~"], temp.path()),
-        (vec!["~/path with spaces"], child.as_path()),
-        (vec!["path with spaces"], child.as_path()),
-        (vec![child.to_str().unwrap()], child.as_path()),
-        (vec!["--", "-dash"], dash.as_path()),
-        (vec!["render"], render_name.as_path()),
+        (vec!["--scan-method=walk"], temp.path()),
+        (vec!["--scan-method=walk", "."], temp.path()),
+        (vec!["--scan-method=walk", "~"], temp.path()),
         (
-            vec!["render", "--scan", "path with spaces"],
+            vec!["--scan-method=walk", "~/path with spaces"],
+            child.as_path(),
+        ),
+        (
+            vec!["--scan-method=walk", "path with spaces"],
+            child.as_path(),
+        ),
+        (
+            vec!["--scan-method=walk", child.to_str().unwrap()],
+            child.as_path(),
+        ),
+        (vec!["--scan-method=walk", "--", "-dash"], dash.as_path()),
+        (vec!["--scan-method=walk", "render"], render_name.as_path()),
+        (
+            vec!["render", "--scan-method=walk", "--scan", "path with spaces"],
             child.as_path(),
         ),
     ];
@@ -379,7 +530,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
             .current_dir(temp.path())
             .env(home_variable, temp.path())
             .env("HOME", temp.path())
-            .arg(r"~\path with spaces")
+            .args(["--scan-method=walk", r"~\path with spaces"])
             .output()
             .unwrap();
         assert_success(&output);
@@ -407,6 +558,7 @@ fn canonical_scan_path_abbreviates_symlinked_home() {
     let output = zdirstat()
         .current_dir(temp.path())
         .env("HOME", &alias)
+        .arg("--scan-method=walk")
         .arg(home.join("child"))
         .output()
         .unwrap();
@@ -427,8 +579,15 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui"],
         &["tui", "--scan", "."],
         &["--tui", "--fps", "24"],
-        &["--tui", "--root", "."],
-        &["--tui", "--root", ".", "--root", "other"],
+        &["--tui", "--scan-method=walk", "--root", "."],
+        &[
+            "--tui",
+            "--scan-method=walk",
+            "--root",
+            ".",
+            "--root",
+            "other",
+        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())

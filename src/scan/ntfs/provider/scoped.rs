@@ -115,16 +115,7 @@ where
     if current.object != Some(root_object) || current.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
     }
-    for node in &mut scan.nodes {
-        if node.entry.kind == EntryKind::Directory {
-            node.entry.coverage = Coverage::Partial;
-            node.retain_missing = true;
-        }
-    }
-    scan.issue(
-        root,
-        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
-    );
+    super::mark_unfenced_ntfs_partial(&mut scan, root, false);
     validate_root()?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {

@@ -143,6 +143,27 @@ fn scan_bulk_compact(
             "filesystem scan cancelled",
         ));
     }
+    mark_unfenced_ntfs_partial(&mut scan, root, incomplete_evidence);
+    #[cfg(windows)]
+    verify_windows_root_path(retained_root, root, root_object)?;
+    scan.emit(ScanEvent::TraversalFinished);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    scan.finish(previous, started)
+}
+
+/// Live MFT enumeration is not atomic. Without verified journal continuity,
+/// mark directories partial so omissions are never treated as confirmed
+/// deletions, and record the provisional journal-continuity diagnostic.
+pub(super) fn mark_unfenced_ntfs_partial<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    root: &Path,
+    incomplete_evidence: bool,
+) {
     for node in &mut scan.nodes {
         if node.entry.kind == EntryKind::Directory {
             node.entry.coverage = Coverage::Partial;
@@ -159,16 +180,6 @@ fn scan_bulk_compact(
         root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
-    #[cfg(windows)]
-    verify_windows_root_path(retained_root, root, root_object)?;
-    scan.emit(ScanEvent::TraversalFinished);
-    if scan.cancelled {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "filesystem scan cancelled",
-        ));
-    }
-    scan.finish(previous, started)
 }
 
 /// Attempt a foreground MFT snapshot; callers can fall back before any events
@@ -597,24 +608,7 @@ fn scan_verified(
             "filesystem scan cancelled",
         ));
     }
-    // Live MFT enumeration is not atomic. Without journal continuity or a
-    // stable snapshot, omissions must not be committed as confirmed deletions.
-    for node in &mut scan.nodes {
-        if node.entry.kind == EntryKind::Directory {
-            node.entry.coverage = Coverage::Partial;
-            node.retain_missing = true;
-        }
-    }
-    if incomplete_evidence {
-        scan.issue(
-            &root,
-            &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
-        );
-    }
-    scan.issue(
-        &root,
-        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
-    );
+    mark_unfenced_ntfs_partial(&mut scan, &root, incomplete_evidence);
     #[cfg(windows)]
     verify_windows_root_path(&retained_root, &root, root_object)?;
     scan.emit(ScanEvent::TraversalFinished);
