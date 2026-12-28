@@ -1489,7 +1489,11 @@ fn launch(
     zdirstat::profile::init();
     process_log::initialize(mode);
     process_log::record(&format!("started: {route}"));
-    let runtime = telemetry::initialize(mode, &Environment::capture());
+    let launch_env = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| Environment::capture().with_dotenv_dir(&cwd).ok())
+        .unwrap_or_else(Environment::capture);
+    let runtime = telemetry::initialize(mode, &launch_env);
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
     operation.event(Severity::Info, "command.started", &attributes);

@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "support/test_port.rs"]
+mod test_port;
+
 use std::{
     fs,
     ops::ControlFlow,
@@ -979,7 +983,7 @@ fn explicit_indexed_query_uses_the_selected_local_database() {
     let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
         .args(["--indexed", "--view", "list", "--index-file"])
         .arg(&fixture.db)
-        .env("ZDIRSTAT_ENDPOINT", "http://127.0.0.1:1")
+        .env("ZDIRSTAT_ENDPOINT", test_port::endpoint())
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

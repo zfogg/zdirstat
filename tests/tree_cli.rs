@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "support/test_port.rs"]
+mod test_port;
+
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
@@ -56,7 +60,7 @@ fn binary(cwd: &Path) -> Command {
         .env("PROGRAMDATA", cwd.join("programdata"))
         .env("APPDATA", cwd.join("appdata"))
         .env("LOCALAPPDATA", cwd.join("localappdata"))
-        .env_remove("ZDIRSTAT_ENDPOINT")
+        .env("ZDIRSTAT_ENDPOINT", test_port::endpoint())
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE")
         .env_remove("ZDIRSTAT_OUTPUT")

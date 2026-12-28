@@ -115,10 +115,9 @@ impl Config {
     /// Capture environment once. `cwd` is the launch directory or the explicitly
     /// configured environment location of a service, never a scan argument.
     pub fn startup(cwd: PathBuf, cli_vim: Option<bool>, trusted_repo: bool) -> Result<Self, Error> {
-        let dotenv = cwd.join(".env");
         let env = Environment::capture()
-            .with_dotenv(&dotenv)
-            .map_err(|error| Error::at("load dotenv", &dotenv, error))?;
+            .with_dotenv_dir(&cwd)
+            .map_err(|(path, error)| Error::at("load dotenv", &path, error))?;
         let home = env::home_dir();
         let config_home = env
             .process("XDG_CONFIG_HOME")

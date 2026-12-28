@@ -192,10 +192,10 @@ impl FileConfig {
 
     fn refresh_settings(&self, path: &Path, data_dir: &Path) -> Result<Settings, RunError> {
         let defaults = Settings::default();
-        let dotenv = path.with_file_name(".env");
+        let env_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let environment = Environment::capture()
-            .with_dotenv(&dotenv)
-            .map_err(|error| format!("managed environment file {dotenv:?}: {error}"))?;
+            .with_dotenv_dir(env_dir)
+            .map_err(|(file, error)| format!("managed environment file {file:?}: {error}"))?;
         let rate = observation_rate(&environment)?;
         let database_size_max = Some(resolve_database_size_max(
             &environment,
@@ -245,10 +245,10 @@ fn observation_rate(environment: &Environment) -> Result<Option<NonZeroU32>, Run
 }
 
 pub(super) fn foreground_observation_rate() -> Result<Option<NonZeroU32>, RunError> {
-    let dotenv = std::env::current_dir()?.join(".env");
+    let cwd = std::env::current_dir()?;
     let environment = Environment::capture()
-        .with_dotenv(&dotenv)
-        .map_err(|error| format!("foreground environment file {dotenv:?}: {error}"))?;
+        .with_dotenv_dir(&cwd)
+        .map_err(|(file, error)| format!("foreground environment file {file:?}: {error}"))?;
     observation_rate(&environment)
 }
 
@@ -280,10 +280,10 @@ pub(crate) fn resolve_database_size_max(
 }
 
 pub(super) fn foreground_database_size_max(cli_limit: Option<u64>) -> Result<u64, RunError> {
-    let dotenv = std::env::current_dir()?.join(".env");
+    let cwd = std::env::current_dir()?;
     let environment = Environment::capture()
-        .with_dotenv(&dotenv)
-        .map_err(|error| format!("foreground environment file {dotenv:?}: {error}"))?;
+        .with_dotenv_dir(&cwd)
+        .map_err(|(file, error)| format!("foreground environment file {file:?}: {error}"))?;
     resolve_database_size_max(&environment, cli_limit, None)
 }
 

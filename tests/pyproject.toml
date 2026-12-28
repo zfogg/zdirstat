@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
   "pytest>=8.3.0",
   "pytest-xdist>=3.6.0",
+  "python-dotenv>=1.2.5",
   "ruff>=0.11.0",
   "ty>=0.0.1a7",
 ]
@@ -18,10 +19,10 @@ addopts = ["-n", "auto", "-v"]
 [tool.ruff]
 target-version = "py312"
 line-length = 88
-include = ["conftest.py", "test_*.py", "fixtures/indexed/generate.py"]
+include = ["conftest.py", "env_config.py", "test_*.py", "fixtures/indexed/generate.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ty.src]
-include = ["conftest.py", "test_*.py", "fixtures/indexed/generate.py"]
+include = ["conftest.py", "env_config.py", "test_*.py", "fixtures/indexed/generate.py"]

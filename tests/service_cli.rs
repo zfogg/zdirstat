@@ -2,6 +2,10 @@ use std::process::Command;
 
 #[cfg(windows)]
 #[allow(dead_code)]
+#[path = "support/test_port.rs"]
+mod test_port;
+#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "support/windows_security.rs"]
 mod windows_security;
 
@@ -800,7 +804,7 @@ fn unelevated_local_index_defaults_to_user_service_state() {
         .env("LOCALAPPDATA", temp.path())
         .env("PROGRAMDATA", temp.path().join("programdata"))
         .env("APPDATA", temp.path().join("appdata"))
-        .env("ZDIRSTAT_ENDPOINT", "http://127.0.0.1:1")
+        .env("ZDIRSTAT_ENDPOINT", test_port::endpoint())
         .env("OTEL_SDK_DISABLED", "true")
         .output()
         .unwrap();

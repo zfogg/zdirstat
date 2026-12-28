@@ -3,6 +3,7 @@
 
 # Local service configuration
 /.env
+/.env.local
 
 # Python test environment
 tests/.venv/

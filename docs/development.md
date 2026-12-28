@@ -82,6 +82,8 @@ tracked in [#18](https://github.com/zfogg/zdirstat/issues/18).
 
 The Make runners use nightly libtest for `--shuffle`, request pretty output, and set the worker count to the larger of 4 and one fewer than the available logical CPUs. Override it with `TEST_THREADS=N`. CI also shuffles the default suite. Regular `cargo test` and CI skip both opt-in suites. [Rust test options](https://doc.rust-lang.org/rustc/tests/index.html)
 
+Both Rust (`src/util/env.rs` via `dotenvy`) and Python (`tests/env_config.py` via `python-dotenv`) centrally load `.env` and `.env.local` in that order (with process environment variables taking highest precedence), covering all environment variables in both files. Integration and Python tests route isolated CLI invocations away from the default service port `8118` using `ZDIRSTAT_TEST_PORT` (default `18118`). Both `.env` and `.env.local` are gitignored.
+
 The [M1 performance baseline](m1-performance.md) has workloads for the production scanner, first map and interactive terminal transport.
 
 `uv run tests/local_loading_console.py BINARY` checks that an in-process walk

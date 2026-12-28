@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import itertools
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -19,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from env_config import load_env, test_endpoint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "indexed"
@@ -223,8 +224,8 @@ def isolated_env(tmp_path: Path) -> dict[str, str]:
     state.mkdir(parents=True, exist_ok=True)
     config.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    env["ZDIRSTAT_ENDPOINT"] = "http://127.0.0.1:1"
+    env = load_env()
+    env["ZDIRSTAT_ENDPOINT"] = test_endpoint()
     env["ZDIRSTAT_OTEL_SHUTDOWN_TIMEOUT_NS"] = "5000000"
     env["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "100000"
     env["HOME"] = str(home)

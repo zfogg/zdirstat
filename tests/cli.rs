@@ -4,6 +4,9 @@ mod disposable_tree;
 #[allow(dead_code)]
 #[path = "support/snapshot.rs"]
 mod snapshot;
+#[allow(dead_code)]
+#[path = "support/test_port.rs"]
+mod test_port;
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "support/windows_security.rs"]
@@ -21,7 +24,9 @@ use disposable_tree::DisposableTree;
 use zdirstat::snapshot::SnapshotTimes;
 
 fn zdirstat() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    test_port::configure_command(&mut command);
+    command
 }
 
 #[test]
@@ -1369,4 +1374,56 @@ fn relative_index_file_is_created_in_the_launch_directory() {
     assert!(output.status.success(), "{output:?}");
     assert!(temp.path().join("relative.sqlite3").is_file());
     assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 4 B"));
+}
+
+#[test]
+fn test_port_precedence_and_validation() {
+    use std::ffi::OsString;
+    use zdirstat::util::env::{DEFAULT_TEST_PORT, Environment, TEST_PORT_ENV};
+
+    let temp = tempfile::tempdir().unwrap();
+    let empty = Environment::from_process([])
+        .with_dotenv_dir(temp.path())
+        .unwrap();
+    assert_eq!(empty.test_port().unwrap(), DEFAULT_TEST_PORT);
+
+    fs::write(temp.path().join(".env"), format!("{TEST_PORT_ENV}=19001\n")).unwrap();
+    let from_env = Environment::from_process([])
+        .with_dotenv_dir(temp.path())
+        .unwrap();
+    assert_eq!(from_env.test_port().unwrap(), 19001);
+
+    fs::write(
+        temp.path().join(".env.local"),
+        format!("{TEST_PORT_ENV}=19002\n"),
+    )
+    .unwrap();
+    let from_local = Environment::from_process([])
+        .with_dotenv_dir(temp.path())
+        .unwrap();
+    assert_eq!(from_local.test_port().unwrap(), 19002);
+
+    let process =
+        Environment::from_process([(OsString::from(TEST_PORT_ENV), OsString::from("19003"))])
+            .with_dotenv_dir(temp.path())
+            .unwrap();
+    assert_eq!(process.test_port().unwrap(), 19003);
+
+    let bad_process =
+        Environment::from_process([(OsString::from(TEST_PORT_ENV), OsString::from("0"))])
+            .with_dotenv_dir(temp.path())
+            .unwrap();
+    let err = bad_process.test_port().unwrap_err();
+    assert!(err.contains("process environment"), "{err}");
+
+    fs::write(
+        temp.path().join(".env.local"),
+        format!("{TEST_PORT_ENV}=not-a-port\n"),
+    )
+    .unwrap();
+    let bad_local = Environment::from_process([])
+        .with_dotenv_dir(temp.path())
+        .unwrap();
+    let err = bad_local.test_port().unwrap_err();
+    assert!(err.contains(".env.local"), "{err}");
 }

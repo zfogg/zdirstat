@@ -48,7 +48,8 @@ pub struct TelemetryRuntime {
 
 fn resolve_shutdown_timeout(mode: Mode, environment: &Environment) -> Duration {
     for key in SHUTDOWN_TIMEOUT_NS_VARS {
-        if let Some(raw) = environment.process(key).and_then(|value| value.to_str())
+        if let Some(raw) = environment.get(key)
+            && let Some(raw) = raw.to_str()
             && let Ok(nanos) = raw.trim().parse::<u64>()
         {
             return Duration::from_nanos(nanos);
@@ -104,7 +105,7 @@ fn collector_defaults(environment: &Environment) -> &'static [&'static str] {
     ];
     if PROTOCOL_SETTINGS
         .iter()
-        .any(|key| environment.process(key).is_some())
+        .any(|key| environment.get(key).is_some())
     {
         &[HTTP_LOCAL, GRPC_LOCAL]
     } else {
@@ -143,7 +144,8 @@ impl Mode {
 /// Initialize telemetry for the selected route unless launch settings disabled it.
 pub fn initialize(mode: Mode, environment: &Environment) -> Option<TelemetryRuntime> {
     if environment
-        .process("OTEL_SDK_DISABLED")
+        .get("OTEL_SDK_DISABLED")
+        .as_deref()
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
     {

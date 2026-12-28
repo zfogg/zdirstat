@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import gzip
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 FIXTURES_DIR = Path(__file__).resolve().parent
 REPO_ROOT = FIXTURES_DIR.parents[2]
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+
+from env_config import load_env, test_endpoint  # noqa: E402
 
 
 def find_zdirstat_binary() -> Path:
@@ -74,8 +78,8 @@ def populate_tree(
 def index_tree(binary: Path, tree_root: Path, db_path: Path, state_dir: Path) -> None:
     if db_path.exists():
         db_path.unlink()
-    env = os.environ.copy()
-    env["ZDIRSTAT_ENDPOINT"] = "http://127.0.0.1:1"
+    env = load_env()
+    env["ZDIRSTAT_ENDPOINT"] = test_endpoint()
     env["OTEL_SDK_DISABLED"] = "true"
     env["HOME"] = str(state_dir)
     env["XDG_STATE_HOME"] = str(state_dir / "state")
