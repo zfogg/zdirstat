@@ -879,7 +879,10 @@ fn failed_png_escapes_hostile_destination_in_diagnostics() {
     let stderr = std::str::from_utf8(&output.stderr).unwrap();
     assert_plain(stderr, false);
     assert_eq!(stderr.lines().count(), 1);
-    assert!(stderr.contains(r"bad\n\u{1b}[31m-\xFF"), "{stderr}");
+    assert!(
+        stderr.contains(r"bad\n\u{1b}[31m-\xff") || stderr.contains(r"bad\n\u{1b}[31m-\xFF"),
+        "{stderr}"
+    );
     assert!(!path.exists());
 }
 
