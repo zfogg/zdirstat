@@ -839,6 +839,7 @@ fn indexer_scans_mounted_ntfs_from_records() {
     let settings = Settings {
         roots: vec![root.clone()],
         ntfs_mft: true,
+        resumable_initial_walk: false,
         ..Settings::default()
     };
     let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
@@ -1002,4 +1003,264 @@ fn reads_ntfs_image_geometry() {
     let names: Vec<_> = paths.iter().map(|entry| entry.path.as_path()).collect();
     assert!(names.contains(&std::path::Path::new("/sample/hello.txt")));
     assert!(names.contains(&std::path::Path::new("/sample/sub/hardlink.txt")));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT (volume root) and access to its backing device"]
+fn resumable_mft_initial_scan_interrupts_resumes_and_cleans_up_on_mounted_ntfs() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+    use zdirstat::daemon::{RefreshHandle, Runtime, Settings};
+
+    let mount = dunce::canonicalize(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("index.sqlite3");
+    let index = zdirstat::index::Index::open(&db_path).unwrap();
+
+    let find_mft_checkpoints = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".zdirstat-checkpoints-"))
+                && path.is_dir()
+            {
+                for cp in std::fs::read_dir(&path).unwrap() {
+                    let cp_path = cp.unwrap().path();
+                    if cp_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("mft-") && n.ends_with(".sqlite3"))
+                    {
+                        found.push(cp_path);
+                    }
+                }
+            }
+        }
+        found
+    };
+
+    // Run 1: start resumable NTFS MFT scan on the mounted volume root, let the
+    // first batch commit and acknowledge, then interrupt during the second commit.
+    let settings = Settings {
+        roots: vec![mount.clone()],
+        ntfs_mft: true,
+        resumable_initial_walk: true,
+        index_file: Some(db_path.clone()),
+        ..Settings::default()
+    };
+    let handle1 = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let commits_seen = Arc::new(AtomicUsize::new(0));
+    let saw_mft_provider = Arc::new(AtomicBool::new(false));
+    let saw_fallback = Arc::new(AtomicBool::new(false));
+    let (interrupt_tx, interrupt_rx) = mpsc::channel();
+    let (resume_publish_tx, resume_publish_rx) = mpsc::channel::<()>();
+
+    let commits_counter = Arc::clone(&commits_seen);
+    let provider_flag = Arc::clone(&saw_mft_provider);
+    let fallback_flag = Arc::clone(&saw_fallback);
+    let runtime1 = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle1,
+        move |_commits| {
+            let count = commits_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            if count == 2 {
+                // Batch 1 is already committed AND acked; hold briefly while
+                // main thread requests shutdown so runtime1 cancels before finishing.
+                let _ = interrupt_tx.send(());
+                let _ = resume_publish_rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        },
+        move |progress| {
+            if progress.provider == Some("ntfs-mft") {
+                provider_flag.store(true, Ordering::Release);
+            }
+            if progress.fallback_reason.is_some() {
+                fallback_flag.store(true, Ordering::Release);
+            }
+        },
+    )
+    .unwrap();
+
+    interrupt_rx.recv_timeout(Duration::from_secs(30)).expect(
+        "resumable MFT scan did not commit at least 2 batches (volume needs >1024 entries)",
+    );
+    // Release publish after drop(runtime1) has set the stop flag so batch 2
+    // completes cleanly while the scan is guaranteed to cancel before finishing.
+    let unblocker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = resume_publish_tx.send(());
+    });
+    drop(runtime1);
+    unblocker.join().unwrap();
+
+    assert!(
+        saw_mft_provider.load(Ordering::Acquire),
+        "Run 1 must use the ntfs-mft provider"
+    );
+    assert!(
+        !saw_fallback.load(Ordering::Acquire),
+        "Run 1 must not fall back from MFT on a readable NTFS volume root"
+    );
+    assert!(
+        index
+            .read()
+            .unwrap()
+            .completed_scan(&mount)
+            .unwrap()
+            .is_none(),
+        "Run 1 was interrupted before finalization"
+    );
+
+    // Verify durable on-disk MFT checkpoint exists with non-zero progress.
+    let checkpoints = find_mft_checkpoints(temp.path());
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "expected exactly one persisted MFT checkpoint after interruption, found: {checkpoints:?}"
+    );
+    let cp_conn = rusqlite::Connection::open(&checkpoints[0]).unwrap();
+    let (phase, next_record, emitted_cursor, emitted_count): (i64, i64, i64, i64) = cp_conn
+        .query_row(
+            "SELECT phase, next_record, emitted_cursor, emitted_count FROM mft_checkpoint_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    drop(cp_conn);
+    assert_eq!(
+        phase, 3,
+        "expected EmittingBatches phase (3) after 2 batches"
+    );
+    assert!(next_record > 0, "expected scanned MFT records > 0");
+    assert!(
+        emitted_cursor >= 0 && emitted_count > 0,
+        "expected durable acked emit cursor before interruption, got cursor={emitted_cursor}, count={emitted_count}"
+    );
+
+    // Run 2: restart a fresh runtime on the same index and verify it resumes
+    // from the persisted MFT checkpoint, finishes cleanly, and removes checkpoint files.
+    let handle2 = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let runtime2 = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle2,
+        |_| Ok(()),
+        move |progress| {
+            if !progress.active {
+                let _ = done_tx.send(progress);
+            }
+        },
+    )
+    .unwrap();
+
+    let finished = done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("resumed MFT scan did not finish");
+    assert!(
+        finished.error.is_none(),
+        "resumed scan failed: {finished:?}"
+    );
+    assert_eq!(finished.provider, Some("ntfs-mft"), "{finished:?}");
+    assert_eq!(finished.fallback_reason, None, "{finished:?}");
+    drop(runtime2);
+
+    // Checkpoint and sidecars must be cleaned up after finalization.
+    let remaining_checkpoints = find_mft_checkpoints(temp.path());
+    assert!(
+        remaining_checkpoints.is_empty(),
+        "MFT checkpoint must be deleted after completion, found: {remaining_checkpoints:?}"
+    );
+
+    // Verify committed data and UNFENCED_NTFS_ISSUE in index.sqlite3.
+    let read = index.read().unwrap();
+    let report = read
+        .completed_scan(&mount)
+        .unwrap()
+        .expect("completed_scan must be recorded after resumed MFT completion");
+    assert!(
+        report.issues.iter().any(|issue| {
+            issue.kind == std::io::ErrorKind::Unsupported
+                && issue
+                    .message
+                    .contains("journal continuity was not verified")
+        }),
+        "completed scan should record UNFENCED_NTFS_ISSUE: {:?}",
+        report.issues
+    );
+
+    // Resident file: apparent == Known(5), allocated == Unknown (proves MFT provider).
+    let hello = read
+        .by_path(&mount, &mount.join("sample/hello.txt"))
+        .unwrap()
+        .expect("sample/hello.txt must be indexed")
+        .entry;
+    assert_eq!(
+        hello.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(5)
+    );
+    assert_eq!(
+        hello.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Unknown
+    );
+
+    // Hard link shares the same filesystem object identity as hello.txt.
+    let hardlink = read
+        .by_path(&mount, &mount.join("sample/sub/hardlink.txt"))
+        .unwrap()
+        .expect("sample/sub/hardlink.txt must be indexed")
+        .entry;
+    assert_eq!(hello.object, hardlink.object);
+
+    // Non-resident bulk files created across multiple emit batches are all indexed.
+    let first_bulk = read
+        .by_path(&mount, &mount.join("bulk/dir_00/file_0000.bin"))
+        .unwrap()
+        .expect("bulk/dir_00/file_0000.bin must be indexed")
+        .entry;
+    let last_bulk = read
+        .by_path(&mount, &mount.join("bulk/dir_24/file_2499.bin"))
+        .unwrap()
+        .expect("bulk/dir_24/file_2499.bin must be indexed")
+        .entry;
+    assert_eq!(
+        first_bulk.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(8192)
+    );
+    assert_eq!(
+        first_bulk.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(8192)
+    );
+    assert_eq!(
+        last_bulk.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(8192)
+    );
+    assert_eq!(
+        last_bulk.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(8192)
+    );
+    drop(read);
+
+    // Run 3: post-completion restart leaves no checkpoint behind and keeps data intact.
+    let handle3 = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let runtime3 = Runtime::start(index.clone(), settings, handle3, |_| Ok(()), |_| {}).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(runtime3);
+    assert!(
+        find_mft_checkpoints(temp.path()).is_empty(),
+        "post-completion restart must not leave behind an MFT checkpoint"
+    );
 }
