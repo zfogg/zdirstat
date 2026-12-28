@@ -436,6 +436,13 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let name = options
         .get_one::<String>("name")
         .expect("service name has a default");
+    // Installing from the already-installed Unix executable replaces its
+    // pathname. Resolve it before the installer unlinks the running image.
+    let start_executable = if verb == "install" && *options.get_one::<bool>("start").unwrap() {
+        Some(std::env::current_exe()?)
+    } else {
+        None
+    };
     if scope == "system" && !crate::local_input::is_elevated()? {
         #[cfg(windows)]
         return Err("System service operations require elevation. Press Windows+X, then A, approve the prompt, and rerun this command in the Administrator terminal. Sudo for Windows may also be used if enabled.".into());
@@ -590,15 +597,15 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     if !status.success() {
         return Err(format!("service {verb} failed ({status})").into());
     }
-    if verb == "install" && *options.get_one::<bool>("start").unwrap() {
+    if let Some(executable) = start_executable {
         // Invoke the same implementation so status and failure handling are identical.
-        return execute_start(scope, name);
+        return execute_start(scope, name, &executable);
     }
     Ok(())
 }
 
-fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
-    let status = ProcessCommand::new(std::env::current_exe()?)
+fn execute_start(scope: &str, name: &str, executable: &std::path::Path) -> Result<(), RunError> {
+    let status = ProcessCommand::new(executable)
         .args([
             "service",
             "start",
@@ -609,7 +616,13 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
             },
         ])
         .args(["--name", name])
-        .status()?;
+        .status()
+        .map_err(|error| {
+            format!(
+                "service installed, but could not launch start using {}: {error}",
+                executable.display()
+            )
+        })?;
     if status.success() {
         Ok(())
     } else {
@@ -619,7 +632,21 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::{command, migrate_index, migrate_index_after_check, scope};
+    use super::{command, execute_start, migrate_index, migrate_index_after_check, scope};
+
+    #[test]
+    fn install_start_launch_failure_reports_installed_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-zdirstat-executable");
+        let error = execute_start("user", "fixture", &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("service installed, but could not launch start"),
+            "{error}"
+        );
+        assert!(error.contains("missing-zdirstat-executable"), "{error}");
+    }
 
     #[test]
     fn profile_index_migration_requires_matching_roots_and_preserves_source() {
