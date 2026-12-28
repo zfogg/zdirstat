@@ -21,6 +21,13 @@ pub mod ntfs;
 pub(crate) use ntfs::verified_mft_link_observation;
 #[cfg(windows)]
 pub(crate) use ntfs::{DirectRootSelection, full_volume_record_capacity};
+#[allow(
+    unused_imports,
+    reason = "resumable daemon MFT initial scan consumes these exports"
+)]
+pub(crate) use ntfs::{
+    MftCompletion, MftEmittedEntry, MftScanPhase, MftStep, MftStepProgress, ResumableMftScan,
+};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "direct-MFT service source integration")]
 pub(crate) use ntfs::{PinnedScopedIndex, RootVerificationFlow};

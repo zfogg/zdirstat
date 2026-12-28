@@ -128,7 +128,7 @@ fn resumed_initial_walk_reports_its_catch_up_pass() {
     let api_progress: zdirstat::api::Progress = progress.into();
     assert_eq!(
         api_progress.message.as_deref(),
-        Some("Rechecking previously visited directories")
+        Some("Rechecking previously visited directories. Scanner: walk")
     );
     let display = api_progress.display_loading().unwrap();
     assert_eq!(

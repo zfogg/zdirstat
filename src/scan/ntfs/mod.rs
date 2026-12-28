@@ -25,6 +25,13 @@ pub(crate) use pipeline::verified_mft_link_observation;
 pub(crate) use provider::PinnedScopedIndex;
 #[cfg(windows)]
 pub(crate) use provider::{DirectRootSelection, full_volume_record_capacity};
+#[allow(
+    unused_imports,
+    reason = "resumable daemon MFT initial scan consumes these exports"
+)]
+pub(crate) use provider::{
+    MftCompletion, MftEmittedEntry, MftScanPhase, MftStep, MftStepProgress, ResumableMftScan,
+};
 #[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
 #[doc(hidden)]
 pub use provider::{probe_windows_retained_root_path, probe_windows_root_volume_binding};

@@ -30,6 +30,14 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), Error> {
 }
 
 #[derive(Debug)]
+pub(super) struct ExternalFinish {
+    pub(super) object: ObjectId,
+    pub(super) started_at: std::time::SystemTime,
+    pub(super) finished_at: std::time::SystemTime,
+    pub(super) issues: Vec<crate::snapshot::ScanIssue>,
+}
+
+#[derive(Debug)]
 pub(super) enum Changes {
     Incremental(Vec<Change>),
     Seed(Box<Seed>),
@@ -38,6 +46,7 @@ pub(super) enum Changes {
         object: ObjectId,
         finished_at: std::time::SystemTime,
     },
+    FinishInitialExternal(Box<ExternalFinish>),
 }
 
 /// A bounded-memory, parent-first copy of a committed requested subtree.
@@ -986,6 +995,21 @@ fn prepare_update<'a>(
             writer.finish_initial(&path, *object, *finished_at)?;
             writer.initial_finished = true;
         }
+        Changes::FinishInitialExternal(finish) => {
+            if writers.contains_key(&writer.root) {
+                return Err(Error::Invalid(
+                    "initial scan finalization requires its own root revision",
+                ));
+            }
+            writer.finish_initial_external(
+                &path,
+                finish.object,
+                finish.started_at,
+                finish.finished_at,
+                &finish.issues,
+            )?;
+            writer.initial_finished = true;
+        }
     }
     Ok(writer)
 }
@@ -1092,6 +1116,68 @@ impl<'a> Writer<'a> {
                 reference_at: finished_at,
             },
             &[],
+        );
+        DeleteRootSubtreeScans::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        UpdateRootScan::builder()
+            .path(&self.root.0)
+            .scan(Some(&encode_payload("scan report", &scan)?))
+            .build()
+            .execute(self.db)?;
+        self.scan = Some(scan);
+        Ok(())
+    }
+
+    fn finish_initial_external(
+        &mut self,
+        root: &Path,
+        object: ObjectId,
+        started_at: std::time::SystemTime,
+        finished_at: std::time::SystemTime,
+        issues: &[crate::snapshot::ScanIssue],
+    ) -> Result<(), Error> {
+        let record = self
+            .get(root)?
+            .ok_or(Error::Invalid("initial scan root is unavailable"))?;
+        if record.parent.is_some()
+            || record.data.metadata.kind != EntryKind::Directory
+            || record.data.metadata.object != Some(object)
+            || record.data.metadata.stale
+            || record.data.metadata.direct == Coverage::Unobserved
+            || record.data.rollup.coverage == Coverage::Unobserved
+        {
+            return Err(Error::Invalid("initial scan root evidence is incomplete"));
+        }
+        if finished_at < started_at {
+            return Err(Error::Invalid("initial scan clock moved backwards"));
+        }
+        let identity = bincode::serialize(&Some(object))?;
+        let changed = self.db.execute(
+            "UPDATE initial_scan_roots SET complete=1,verify_after_pending=0,reconcile_active=0 WHERE root=?1 AND object=?2 AND complete=0",
+            rusqlite::params![&self.root.0, identity],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid(
+                "initial scan checkpoint is not ready to finalize",
+            ));
+        }
+        self.db.execute(
+            "DELETE FROM initial_scan_seen WHERE root=?1",
+            [&self.root.0],
+        )?;
+        self.db.execute(
+            "DELETE FROM initial_scan_directories WHERE root=?1",
+            [&self.root.0],
+        )?;
+        let scan = Scan::new(
+            crate::snapshot::SnapshotTimes {
+                started_at,
+                finished_at,
+                reference_at: finished_at,
+            },
+            issues,
         );
         DeleteRootSubtreeScans::builder()
             .root(&self.root.0)

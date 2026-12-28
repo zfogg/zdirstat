@@ -1198,29 +1198,6 @@ pub struct Runtime {
     watch_ready: tokio::sync::watch::Receiver<bool>,
 }
 
-fn resumable_walk_supported(settings: &Settings) -> bool {
-    settings.resumable_initial_walk
-        && (!settings.ntfs_mft || cfg!(any(target_os = "linux", target_os = "macos")))
-}
-
-fn root_prefers_resumable_walk(settings: &Settings, root: &Path) -> bool {
-    if !settings.resumable_initial_walk {
-        return false;
-    }
-    if !settings.ntfs_mft {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        !crate::scan::ntfs::is_ntfs_path(root) || crate::scan::ntfs::probe(root).is_err()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = root;
-        false
-    }
-}
-
 impl Runtime {
     pub fn start(
         index: Index,
@@ -1337,9 +1314,9 @@ impl Runtime {
             handle
                 .0
                 .managed_walk
-                .store(resumable_walk_supported(&settings), Ordering::Release);
+                .store(settings.resumable_initial_walk, Ordering::Release);
             for (root, state) in &mut *states {
-                state.managed_initial_pending = root_prefers_resumable_walk(&settings, root);
+                state.managed_initial_pending = settings.resumable_initial_walk;
                 state.last_completed = read
                     .completed_scan(root)
                     .map_err(io::Error::other)?
@@ -1987,6 +1964,7 @@ struct ScanOutcome {
     status: Progress,
     retries: BTreeSet<PathBuf>,
     update: Result<Update, Error>,
+    initial_completed: bool,
 }
 
 /// Traversals share one observation budget, including the demand slot used
@@ -2202,7 +2180,7 @@ fn work(
             });
         }
     }
-    let checkpoint_directory = if resumable_walk_supported(settings) {
+    let checkpoint_directory = if settings.resumable_initial_walk {
         crate::index::initial_scan::lease_directory(index.database_path())
             .and_then(|path| {
                 if shared
@@ -2224,7 +2202,7 @@ fn work(
                     &path,
                 )?)
             })
-            .map_err(|error| eprintln!("resumable walk unavailable: {error}"))
+            .map_err(|error| eprintln!("resumable initial scan unavailable: {error}"))
             .ok()
     } else {
         None
@@ -2283,6 +2261,7 @@ fn work(
                         status: started,
                         retries: BTreeSet::new(),
                         update: Err(Error::Invalid("index refresh worker panicked")),
+                        initial_completed: false,
                     });
                     let attached = operation.attach();
                     let result = finish_scan(
@@ -2400,8 +2379,7 @@ fn work(
                 let initial_sender = &initial_sender;
                 let resumable = checkpoint_directory.is_some()
                     && generation.is_none()
-                    && started.path == started.root
-                    && root_prefers_resumable_walk(settings, &started.root);
+                    && started.path == started.root;
                 let defer_unindexed_branch = started.path != started.root
                     && shared
                         .roots
@@ -2445,6 +2423,7 @@ fn work(
                     } else {
                         Ok(false)
                     };
+                    let initial_completed = matches!(initial_result, Ok(true));
                     let update = match initial_result {
                         Ok(true) => index
                             .read()
@@ -2514,6 +2493,7 @@ fn work(
                         status,
                         retries,
                         update,
+                        initial_completed,
                     }
                 });
                 active[slot] = Some((started, operation, task));
@@ -3278,6 +3258,7 @@ fn finish_scan(
         mut status,
         mut retries,
         update,
+        initial_completed,
     } = outcome;
     let cancelled = matches!(&update, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         && shared.stopping();
@@ -3320,8 +3301,9 @@ fn finish_scan(
         state.active_path = None;
         state.active_generation = None;
         state.last_completed = status.last_completed;
-        if root_prefers_resumable_walk(settings, &status.root)
-            && (!state.managed_initial_pending || (status.error.is_none() && status.issues == 0))
+        if settings.resumable_initial_walk
+            && (!state.managed_initial_pending
+                || (status.error.is_none() && (status.issues == 0 || initial_completed)))
         {
             state.finish_managed(status.path == status.root, now);
         }
@@ -3330,7 +3312,7 @@ fn finish_scan(
         } else {
             Duration::from_secs(30)
         });
-        let initial_failure = root_prefers_resumable_walk(settings, &status.root)
+        let initial_failure = settings.resumable_initial_walk
             && state.managed_initial_pending
             && status.path == status.root
             && status.error.is_some();
@@ -4445,6 +4427,7 @@ mod tests {
                     status,
                     retries: BTreeSet::new(),
                     update: Err(error),
+                    initial_completed: false,
                 },
                 &index,
                 &settings,
@@ -4963,6 +4946,7 @@ mod tests {
                     status,
                     retries: BTreeSet::new(),
                     update: Err(Error::Invalid("branch fixture")),
+                    initial_completed: false,
                 },
                 &index,
                 &settings,
@@ -5046,6 +5030,7 @@ mod tests {
                 status,
                 retries: BTreeSet::new(),
                 update: Ok(Update::changes(root.clone(), revision, Vec::new())),
+                initial_completed: false,
             },
             &index,
             &settings,
@@ -5171,6 +5156,7 @@ mod tests {
                     status: status(),
                     retries: BTreeSet::new(),
                     update: Err(Error::Invalid("incomplete fixture")),
+                    initial_completed: false,
                 },
                 &index,
                 &settings,
@@ -5217,6 +5203,7 @@ mod tests {
                 status: status(),
                 retries: BTreeSet::new(),
                 update: Ok(Update::changes(root.clone(), revision, Vec::new())),
+                initial_completed: false,
             },
             &index,
             &settings,
@@ -7797,5 +7784,71 @@ mod tests {
                 dirty_paths: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn ntfs_mft_resumable_initial_scan_registers_checkpoint_dir_and_falls_back_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"hello").unwrap();
+        let database = root.join("index.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let checkpoint_dir = crate::index::initial_scan::lease_directory(&database).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: true,
+                resumable_initial_walk: true,
+                index_file: Some(database),
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            move |status| {
+                if !status.active {
+                    let _ = tx.send(status);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let finished = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("resumable initial scan did not complete");
+        assert!(finished.error.is_none(), "{finished:?}");
+        if crate::scan::ntfs::is_ntfs_path(&root) {
+            assert!(finished.fallback_reason.is_some(), "{finished:?}");
+        } else {
+            assert_eq!(finished.fallback_reason, None, "{finished:?}");
+        }
+        assert_eq!(finished.provider, Some("walk"));
+        assert!(
+            !handle
+                .0
+                .roots
+                .lock()
+                .unwrap()
+                .get(&root)
+                .unwrap()
+                .managed_initial_pending
+        );
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &root.join("file.txt"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            read.by_path(&root, &checkpoint_dir).unwrap().is_none(),
+            "checkpoint directory inside root must remain excluded via InternalDirectory"
+        );
+        drop(read);
+        drop(runtime);
     }
 }

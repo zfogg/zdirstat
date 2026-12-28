@@ -248,8 +248,15 @@ Foreground commands do not use this cap.
 also be overridden with `zdirstat daemon --scan-method walk|mft`,
 `zdirstat server --index --scan-method walk|mft`, or
 `zdirstat index --scan-method walk|mft`. The foreground indexer starts
-watching and scanning its roots immediately. Initial walk scans commit bounded
-batches and resume an interrupted traversal; on restart they reconcile previously
+watching and scanning its roots immediately. Initial walk and persistent
+`ntfs_mft` scans share the resumable initial scan lifecycle: both commit
+bounded incremental batches, persist checkpoints under the service checkpoint
+directory (excluded from indexing and preserved across shutdown/restart),
+resume from their last committed cursor on restart instead of starting over,
+and remove checkpoints only after finalization commits. If raw MFT access is
+unavailable or unsupported for a root, the persistent indexer records the
+fallback reason and falls back to the resumable initial walk without losing
+checkpointing. On restart after completion, the service reconciles previously
 indexed roots to catch offline changes.
 
 For a managed daemon, foreground `server --index`, or separate `index` process,

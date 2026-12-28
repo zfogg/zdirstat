@@ -1546,6 +1546,13 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
 
 #[tokio::test]
 async fn standalone_mft_index_reports_walk_fallback() {
+    #[cfg(windows)]
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        eprintln!(
+            "skipped: this test requires an unelevated token; the NTFS provider requires elevation"
+        );
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
     fs::create_dir(&root).unwrap();

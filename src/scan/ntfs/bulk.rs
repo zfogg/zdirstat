@@ -156,6 +156,241 @@ pub(super) fn visit_selected(
     Ok(())
 }
 
+/// Compact two-bit-per-record snapshot of the MFT allocation bitmap so chunked
+/// sequential scanning does not re-read `$MFT::$BITMAP` on every chunk.
+pub(super) struct BitmapSnapshot {
+    /// 2 bits per slot: 0 = unknown (`None`), 1 = unused (`Some(false)`), 2 = used (`Some(true)`).
+    packed: Vec<u8>,
+    record_count: u64,
+}
+
+impl BitmapSnapshot {
+    pub(super) fn capture(mft: &RawMft<'_>, limit: u64) -> io::Result<Self> {
+        Self::from_fn(limit, |number| mft.bitmap_usage(number))
+    }
+
+    fn from_fn(limit: u64, mut lookup: impl FnMut(u64) -> Option<bool>) -> io::Result<Self> {
+        let count = usize::try_from(limit).map_err(io::Error::other)?;
+        let bytes = count.div_ceil(4);
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(bytes).map_err(io::Error::other)?;
+        packed.resize(bytes, 0);
+        for number in 0..limit {
+            let code: u8 = match lookup(number) {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            };
+            let idx = (number as usize) >> 2;
+            let shift = ((number as usize) & 3) * 2;
+            packed[idx] |= code << shift;
+        }
+        Ok(Self {
+            packed,
+            record_count: limit,
+        })
+    }
+
+    pub(super) fn get(&self, number: u64) -> Option<bool> {
+        if number >= self.record_count {
+            return None;
+        }
+        let idx = (number as usize) >> 2;
+        let shift = ((number as usize) & 3) * 2;
+        match (self.packed[idx] >> shift) & 0b11 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// One base record read during a bounded sequential chunk pass.
+pub(super) struct BulkBaseRecord {
+    pub entry: RawMftEntry,
+    pub evidence: MftEvidence,
+}
+
+/// One extension record read during a bounded sequential chunk pass.
+pub(super) struct BulkExtensionRecord {
+    pub ext_record: u64,
+    pub base_reference: u64,
+    pub links: Box<[ntfs_mft::RawMftLink]>,
+}
+
+/// Output of one bounded logical chunk `[start_record, next_record)`.
+pub(super) struct BulkRecordChunk {
+    pub bases: Vec<BulkBaseRecord>,
+    pub extensions: Vec<BulkExtensionRecord>,
+    pub next_record: u64,
+    pub unaccounted_count: u64,
+    pub unknown_bitmap_slots: u64,
+}
+
+/// Sequential logical `$MFT` chunk reader that streams bounded record windows
+/// starting at any `next_record` without buffering the whole volume in RAM.
+pub(super) struct BulkChunkStream {
+    stream: MftStream<BufferedSeeker<ntfs_mft::MftByteReader>>,
+    bitmap: BitmapSnapshot,
+    total_records: u64,
+    mft_record_count: u64,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    cluster_size: u64,
+    #[cfg(windows)]
+    expensive_checks: u8,
+}
+
+impl BulkChunkStream {
+    pub(super) fn open(mft: &RawMft<'_>, serial: u64) -> io::Result<Self> {
+        if mft.volume_serial() != serial {
+            return Err(io::Error::other("NTFS MFT volume changed"));
+        }
+        const BUFFER_BYTES: usize = 4 * 1024 * 1024;
+        let source = mft.byte_reader().map_err(io::Error::other)?;
+        let reader = BufferedSeeker::new(BUFFER_BYTES, source);
+        let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
+        let stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+        let total_records = stream.record_count();
+        let bitmap = BitmapSnapshot::capture(mft, total_records)?;
+        Ok(Self {
+            stream,
+            bitmap,
+            total_records,
+            mft_record_count: mft.record_count(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            cluster_size: mft.cluster_size(),
+            #[cfg(windows)]
+            expensive_checks: 0,
+        })
+    }
+
+    pub(super) fn total_records(&self) -> u64 {
+        self.total_records
+    }
+
+    /// Read up to `max_records` logical MFT records starting at `start_record`.
+    pub(super) fn read_chunk(
+        &mut self,
+        volume: &ntfs_mft::Volume,
+        start_record: u64,
+        max_records: u64,
+        mut cancel: impl FnMut() -> bool,
+    ) -> io::Result<BulkRecordChunk> {
+        if start_record > self.total_records {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT chunk start exceeds stream record count",
+            ));
+        }
+        let end_record = start_record
+            .saturating_add(max_records.max(1))
+            .min(self.total_records);
+        let mut bases = Vec::new();
+        let mut extensions = Vec::new();
+        let mut unaccounted_count = 0u64;
+        let mut unknown_bitmap_slots = if start_record == 0 {
+            self.mft_record_count.saturating_sub(self.total_records)
+        } else {
+            0
+        };
+        let mut lazy_mft: Option<RawMft<'_>> = None;
+        let mut allocation_inspector = None;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let allow_sparse_compressed = !super::has_batch_inspection_hook();
+
+        for number in start_record..end_record {
+            if (number - start_record).is_multiple_of(1024) && cancel() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scan cancelled",
+                ));
+            }
+            let used = self.bitmap.get(number);
+            if used.is_none() {
+                unknown_bitmap_slots += 1;
+            }
+            let record = match self.stream.read_record(number) {
+                Ok(record) => record,
+                Err(error) if error.is_io_error() => return Err(io::Error::other(error)),
+                Err(_) => {
+                    if used == Some(true) {
+                        unaccounted_count += 1;
+                    }
+                    continue;
+                }
+            };
+            let mut entry = record.entry;
+            if !entry.is_used || used == Some(false) {
+                if entry.is_used != (used == Some(true)) && used.is_some() {
+                    unaccounted_count += 1;
+                }
+                continue;
+            }
+            // Named stream descriptions are not consumed by scanner accounting.
+            entry.alternate_data_streams = Box::new([]);
+            if let Some(base) = entry.base_reference() {
+                extensions.try_reserve(1).map_err(io::Error::other)?;
+                extensions.push(BulkExtensionRecord {
+                    ext_record: entry.record_number,
+                    base_reference: base.get(),
+                    links: entry.links,
+                });
+            } else {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                let in_mem = super::in_memory_evidence(
+                    &self.stream,
+                    &entry,
+                    record.metadata,
+                    self.cluster_size,
+                    allow_sparse_compressed,
+                );
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                let in_mem: Option<MftEvidence> = None;
+
+                let evidence = match in_mem {
+                    Some(evidence) => evidence,
+                    None => {
+                        #[cfg(windows)]
+                        super::poll_expensive_verification(
+                            &mut self.expensive_checks,
+                            entry.is_sparse || entry.is_compressed,
+                            || {
+                                if cancel() {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                }
+                            },
+                        )?;
+                        let mft = match &lazy_mft {
+                            Some(mft) => mft,
+                            None => {
+                                let opened = volume.raw_mft().map_err(io::Error::other)?;
+                                lazy_mft.insert(opened)
+                            }
+                        };
+                        super::batched_evidence(
+                            mft,
+                            &entry,
+                            record.metadata,
+                            &mut allocation_inspector,
+                        )?
+                    }
+                };
+                bases.try_reserve(1).map_err(io::Error::other)?;
+                bases.push(BulkBaseRecord { entry, evidence });
+            }
+        }
+        Ok(BulkRecordChunk {
+            bases,
+            extensions,
+            next_record: end_record,
+            unaccounted_count,
+            unknown_bitmap_slots,
+        })
+    }
+}
+
 pub(super) fn collect(
     volume: &ntfs_mft::Volume,
     mft: &RawMft<'_>,
@@ -482,6 +717,26 @@ mod buffered_tests {
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [4]);
         assert_eq!(after - before, 1);
+    }
+
+    #[test]
+    fn bitmap_snapshot_preserves_three_state_usage_and_bounds() {
+        let snapshot = BitmapSnapshot::from_fn(25, |n| match n % 3 {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        })
+        .unwrap();
+        for n in 0..25 {
+            let expected = match n % 3 {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            };
+            assert_eq!(snapshot.get(n), expected, "mismatch at slot {n}");
+        }
+        assert_eq!(snapshot.get(25), None);
+        assert_eq!(snapshot.get(u64::MAX), None);
     }
 }
 

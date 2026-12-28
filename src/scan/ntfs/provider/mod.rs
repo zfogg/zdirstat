@@ -29,6 +29,9 @@ use identity::{verify_windows_root_path, verify_windows_root_volume};
 pub(in crate::scan::ntfs) use observation::*;
 use scoped::*;
 pub(in crate::scan) use staged::scan_staged;
+pub(crate) use staged::{
+    MftCompletion, MftEmittedEntry, MftScanPhase, MftStep, MftStepProgress, ResumableMftScan,
+};
 
 /// Convert compact bulk records into the ordinary scan and accounting model.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

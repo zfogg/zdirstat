@@ -317,6 +317,26 @@ impl Update {
         }
     }
 
+    pub(crate) fn finish_initial_external(
+        root: PathBuf,
+        expected: Revision,
+        object: ObjectId,
+        started_at: SystemTime,
+        finished_at: SystemTime,
+        issues: Vec<crate::snapshot::ScanIssue>,
+    ) -> Self {
+        Self {
+            root,
+            expected,
+            changes: writer::Changes::FinishInitialExternal(Box::new(writer::ExternalFinish {
+                object,
+                started_at,
+                finished_at,
+                issues,
+            })),
+        }
+    }
+
     pub(crate) fn expected_revision(&self) -> Revision {
         self.expected
     }
