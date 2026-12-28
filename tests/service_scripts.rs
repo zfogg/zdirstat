@@ -1,5 +1,203 @@
 use std::{fs, process::Command};
 
+#[cfg(unix)]
+#[test]
+fn system_lease_check_runs_as_the_state_owner() {
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '%s\n' "$fake_owner"; }}
+sudo() {{ printf '%s\n' "$*"; }}
+control_fixture() {{ printf 'direct %s\n' "$*"; }}
+{}
+control=control_fixture; data='/test/state with spaces'; backend=systemd
+scope=system; fake_owner=12345
+prepare_lease_control
+[ "$(lease_stopped)" = '-n -u #12345 -- control_fixture daemon stopped --data-dir /test/state with spaces' ]
+scope=system; fake_owner=0
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+scope=user
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh").args(["-c", &check]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_legacy_lock_is_reported_without_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("writer.lock");
+    fs::write(&lock, b"existing lock").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '12345\n'; }}
+sudo() {{ return 1; }}
+{}
+scope=system; backend=systemd; data=$ZDIRSTAT_TEST_STATE
+prepare_lease_control
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_STATE", temp.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot access"));
+    assert_eq!(fs::read(lock).unwrap(), b"existing lock");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_lease_preflight_does_not_stop_system_service() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("stopped");
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("\nstop() {").unwrap();
+    let end = script[start..].find("\ncase \"$action\" in").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+select_control() {{ :; }}
+prepare_lease_control() {{ exit 1; }}
+systemctl_for_scope() {{ touch "$ZDIRSTAT_STOP_MARKER"; }}
+wait_stopped() {{ :; }}
+{}
+backend=systemd; unit=fixture.service
+if (stop); then exit 1; fi
+[ ! -e "$ZDIRSTAT_STOP_MARKER" ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_STOP_MARKER", marker)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_reinstall_stop_does_not_change_state_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let definition = temp.path().join("existing.service");
+    fs::write(&definition, b"existing").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("install_files() {").unwrap();
+    let end = script[start..].find("require_install() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+absolute() {{ :; }}
+mkdir() {{ :; }}
+chown() {{ echo ownership-changed; }}
+chmod() {{ echo mode-changed; }}
+stop() {{ echo stop-attempted; return 1; }}
+{}
+binary=/bin/sh; source_config=; validate_config=; check_root=; check_method=; check_port=
+scope=system; stage=; identity=fixture; group=fixture
+program=/unused; config_dir=/unused; data=/unused; config=/unused/config
+definition=$ZDIRSTAT_TEST_DEFINITION
+install_files
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_DEFINITION", definition)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stop-attempted"));
+    assert!(!stdout.contains("ownership-changed") && !stdout.contains("mode-changed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_reinstall_config_validation_does_not_stop_or_change_state_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let definition = temp.path().join("existing.service");
+    let existing_config = temp.path().join("existing.toml");
+    let candidate_config = temp.path().join("candidate.toml");
+    let rejecting_binary = temp.path().join("fake-zdirstat");
+    fs::write(&definition, b"existing").unwrap();
+    fs::write(&existing_config, b"[daemon]\nroots = ['/existing']\n").unwrap();
+    fs::write(&candidate_config, b"[daemon]\nroots = ['/candidate']\n").unwrap();
+    fs::write(&rejecting_binary, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&rejecting_binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("install_files() {").unwrap();
+    let end = script[start..].find("require_install() {").unwrap() + start;
+    for validate_config in ["1", ""] {
+        let check = format!(
+            r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+absolute() {{ :; }}
+mkdir() {{ :; }}
+chown() {{ echo ownership-changed; }}
+chmod() {{ echo mode-changed; }}
+stop() {{ echo stop-attempted; }}
+{}
+binary=$ZDIRSTAT_TEST_BINARY
+source_config=$ZDIRSTAT_TEST_CANDIDATE
+validate_config=$ZDIRSTAT_TEST_VALIDATE
+check_root=1; check_method=; check_port=
+scope=system; stage=; identity=fixture; group=fixture
+program=/unused; config_dir=/unused; data=/unused
+config=$ZDIRSTAT_TEST_EXISTING
+definition=$ZDIRSTAT_TEST_DEFINITION
+install_files
+"#,
+            &script[start..end]
+        );
+        let output = Command::new("sh")
+            .args(["-c", &check])
+            .env("ZDIRSTAT_TEST_BINARY", &rejecting_binary)
+            .env("ZDIRSTAT_TEST_EXISTING", &existing_config)
+            .env("ZDIRSTAT_TEST_CANDIDATE", &candidate_config)
+            .env("ZDIRSTAT_TEST_VALIDATE", validate_config)
+            .env("ZDIRSTAT_TEST_DEFINITION", &definition)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("stop-attempted")
+                && !stdout.contains("ownership-changed")
+                && !stdout.contains("mode-changed"),
+            "validate_config={validate_config:?} stdout={stdout}"
+        );
+    }
+}
+
 fn script() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if cfg!(windows) {
