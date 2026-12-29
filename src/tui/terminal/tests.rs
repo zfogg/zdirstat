@@ -3788,6 +3788,7 @@ mod paged_host_races {
                         ordinal: request.ordinal,
                         events,
                         next,
+                        instance: None,
                     };
                     served_bytes.fetch_add(
                         serde_json::to_vec(&page).unwrap().len() as u64,
